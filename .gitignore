@@ -1,0 +1,11 @@
+build/
+out/
+.vs/
+.vscode/
+*.user
+*.log
+CMakeUserPresets.json
+Plugin/
+__pycache__/
+.pytest_cache/
+last run.log

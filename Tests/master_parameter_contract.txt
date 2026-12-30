@@ -1,0 +1,35 @@
+input.trim | -24 .. 24 lin
+tone.on | 0 .. 1 lin
+tone.low_cut | 10 .. 80 log
+tone.low_gain | -9 .. 9 lin
+tone.low_freq | 40 .. 250 log
+tone.body_gain | -9 .. 9 lin
+tone.body_freq | 150 .. 800 log
+tone.presence_gain | -9 .. 9 lin
+tone.presence_freq | 1000 .. 6000 log
+tone.air_gain | -9 .. 9 lin
+tone.air_freq | 6000 .. 16000 log
+tone.route | 0 .. 2 lin | Stereo, Mid, Side
+tone.mix | 0 .. 100 lin
+glue.on | 0 .. 1 lin
+glue.threshold | -40 .. 0 lin
+glue.ratio | 1 .. 10 log
+glue.attack | 1 .. 100 log
+glue.release | 30 .. 1000 log
+glue.low_cut | 20 .. 300 log
+glue.amount | 0 .. 150 lin
+glue.route | 0 .. 2 lin | Stereo, Mid, Side
+glue.mix | 0 .. 100 lin
+warmth.on | 0 .. 1 lin
+warmth.amount | 0 .. 100 lin
+warmth.character | 0 .. 1 lin | Tape, Tube
+warmth.route | 0 .. 2 lin | Stereo, Mid, Side
+warmth.mix | 0 .. 100 lin
+width.on | 0 .. 1 lin
+width.width | 0 .. 200 lin
+width.mono_below | 20 .. 300 log
+loudness.push | -24 .. 24 lin
+loudness.ceiling | -6 .. 0 lin
+loudness.release | 20 .. 1000 log
+loudness.target | -36 .. -5 lin
+bypass | 0 .. 1 lin

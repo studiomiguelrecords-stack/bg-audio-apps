@@ -1,0 +1,51 @@
+<!doctype html><html lang="bg"><meta charset="utf-8"><title>AAF за аудио пост / AAF for audio post</title>
+<style>@page{size:A4;margin:14mm 16mm}body{font:10.6pt/1.4 "Segoe UI",sans-serif;color:#1d1d1f;margin:0 auto;max-width:180mm}
+section{page-break-after:always}section:last-child{page-break-after:auto}h1{font-size:19pt;margin:0 0 2mm}
+h2{font-size:12.5pt;margin:4.5mm 0 1.5mm}ul,ol{margin:0;padding-left:5.5mm}li{margin:.8mm 0}p{margin:1.5mm 0}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #c9c9ce;padding:1.6mm 2.2mm;text-align:left;vertical-align:top}th{background:#f1f1f4}</style>
+<section lang="bg"><h1>Какво да пратиш за аудио пост</h1>
+<p>Една папка с три неща: <b>AAF</b>, <b>звуковите файлове</b> и <b>референтно видео</b>. Всички от една и съща заключена версия на монтажа.</p>
+<h2>Преди експорта</h2><ul>
+<li>Направи копие на секвенцията и работи по него.</li>
+<li>Подреди пистите и ги кръсти: <b>VO</b> (диктор), <b>INT</b> (интервюта), <b>MX</b> (музика), <b>FX</b> (ефекти и атмосфери), <b>ARCHIVE</b> (архив).</li>
+<li>Не смесвай различни видове звук на една писта.</li>
+<li>Остави всички микрофони от снимките, и петличката, и пушката, дори единият да е заглушен.</li>
+<li>Не слагай шумопотискане, компресор или еквалайзер. Нивата и фейдовете остави, те се пренасят.</li>
+<li>Разгъни вложените секвенции и мултикамерите. Клип с променена скорост запиши като нов звук и остави оригинала до него на заглушена писта.</li></ul>
+<h2>Настройки на AAF</h2><ul>
+<li>48 kHz, 24 бита, без MP3 или AAC.</li><li>Запас (handles) <b>10 секунди</b> в двата края: 250 кадъра при 25 fps.</li>
+<li>Без сваляне до моно или стерео (mixdown).</li><li>Звукът да е в отделни файлове до AAF или вграден в него.</li></ul>
+<table><tr><th>Програма</th><th>Къде</th></tr>
+<tr><td>Premiere Pro</td><td>File → Export → AAF. Mixdown Video и Breakout to Mono: изключени. Trim Audio Files с Handle Frames 250. Render Audio Clip Effects: изключено.</td></tr>
+<tr><td>Media Composer</td><td>Експорт като AAF, само звук, Consolidate Media с handles 250 кадъра, в същата папка.</td></tr>
+<tr><td>DaVinci Resolve</td><td>Deliver → Pro Tools, 48 kHz, 24 бита, handles 250 кадъра.</td></tr></table>
+<p>Имената на менютата се различават леко между версиите.</p>
+<h2>Референтно видео</h2><ul>
+<li>H.264 MP4 или MOV, <b>същата честота на кадрите</b> като секвенцията и същото начало и край.</li>
+<li>Таймкод върху картината.</li><li>Работният микс вътре като звук. По него се проверява синхронът.</li>
+<li>Кратък бип с един бял кадър 2 секунди преди началото и 2 секунди след края.</li></ul>
+<h2>Последна проверка</h2><ol><li>Отвори AAF в празен проект и виж дали звукът е там.</li>
+<li>Провери дали папката със звука е пълна.</li><li>Напиши честотата на кадрите, началния таймкод и дължината.</li></ol></section>
+<section lang="en"><h1>What to send for audio post</h1>
+<p>One folder with three things: the <b>AAF</b>, the <b>audio files</b> and a <b>reference video</b>. All from the same locked version of the edit.</p>
+<h2>Before you export</h2><ul>
+<li>Duplicate the sequence and work on the copy.</li>
+<li>Sort and name the tracks: <b>VO</b> (narration), <b>INT</b> (interviews), <b>MX</b> (music), <b>FX</b> (effects and ambience), <b>ARCHIVE</b>.</li>
+<li>Don't mix different kinds of sound on one track.</li>
+<li>Keep every microphone from the shoot, lavalier and boom, even if one is muted.</li>
+<li>Leave out noise reduction, compression and EQ. Keep levels and fades, they come across.</li>
+<li>Expand nested sequences and multicam clips. Render a clip with changed speed to new audio and keep the original next to it on a muted track.</li></ul>
+<h2>AAF settings</h2><ul>
+<li>48 kHz, 24-bit, no MP3 or AAC.</li><li><b>10 second</b> handles at both ends: 250 frames at 25 fps.</li>
+<li>No mixdown to mono or stereo.</li><li>Audio as separate files next to the AAF, or embedded in it.</li></ul>
+<table><tr><th>Program</th><th>Where</th></tr>
+<tr><td>Premiere Pro</td><td>File → Export → AAF. Mixdown Video and Breakout to Mono: off. Trim Audio Files with Handle Frames 250. Render Audio Clip Effects: off.</td></tr>
+<tr><td>Media Composer</td><td>Export as AAF, audio only, Consolidate Media with 250 frame handles, into the same folder.</td></tr>
+<tr><td>DaVinci Resolve</td><td>Deliver → Pro Tools, 48 kHz, 24-bit, 250 frame handles.</td></tr></table>
+<p>Menu names differ slightly between versions.</p>
+<h2>Reference video</h2><ul>
+<li>H.264 MP4 or MOV, <b>same frame rate</b> as the sequence, same start and end.</li>
+<li>Timecode burnt into the picture.</li><li>Your working mix as its sound. Sync is checked against it.</li>
+<li>A short beep with one white frame 2 seconds before the start and 2 seconds after the end.</li></ul>
+<h2>Last check</h2><ol><li>Open the AAF in an empty project and see that the audio is there.</li>
+<li>Check that the audio folder is complete.</li><li>Write down the frame rate, start timecode and length.</li></ol></section></html>
