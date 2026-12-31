@@ -49,6 +49,7 @@ class Clip:
     role: str = "?"
     confidence: float = 0.0
     reason: str = ""
+    finished: bool = False  # sound that is mixed already: only touched lightly, as a whole
 
     @property
     def end(self) -> Fraction:

@@ -1,7 +1,9 @@
-# Installs Doc Post for the current user: the engine in its own folder, the window in REAPER's Scripts folder.
+# Installs Doc Post for the current user: the program in its own folder, an icon on the desktop and in the Start menu,
+# and the window for REAPER in its Scripts folder when REAPER is there.
 param(
   [string]$Target = "$env:USERPROFILE\DocPost",
   [string]$Scripts = "$env:APPDATA\REAPER\Scripts\Doc Post",
+  [string[]]$Icons = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')),
   [string]$Python = ""
 )
 $ErrorActionPreference = 'Stop'
@@ -14,8 +16,8 @@ if (-not $Python) {
 }
 
 Write-Host "Engine: $Target"
-New-Item -ItemType Directory -Force $Target, $Scripts | Out-Null
-foreach ($item in 'docpost', 'start.py', 'requirements.txt') {
+New-Item -ItemType Directory -Force $Target | Out-Null
+foreach ($item in 'docpost', 'start.py', 'requirements.txt', 'Doc Post.ico') {
   Copy-Item -Recurse -Force (Join-Path $PSScriptRoot $item) $Target
 }
 $own = Join-Path $Target 'python'
@@ -27,9 +29,23 @@ Write-Host 'Fetching the libraries (about 100 MB the first time)...'
 & "$own\Scripts\python.exe" -m pip install --quiet --disable-pip-version-check -r "$Target\requirements.txt"
 if ($LASTEXITCODE) { throw 'The libraries could not be installed.' }
 
-Copy-Item -Force "$PSScriptRoot\reaper\*.lua" $Scripts
-$text = "python=$own\Scripts\pythonw.exe`nengine=$Target`n"
-[IO.File]::WriteAllText("$Scripts\Doc Post.config", $text, (New-Object Text.UTF8Encoding $false))
+$reaper = Split-Path (Split-Path $Scripts)
+if ((Test-Path $reaper) -or $PSBoundParameters.ContainsKey('Scripts')) {
+  New-Item -ItemType Directory -Force $Scripts | Out-Null
+  Copy-Item -Force "$PSScriptRoot\reaper\*.lua" $Scripts
+  $text = "python=$own\Scripts\pythonw.exe`nengine=$Target`n"
+  [IO.File]::WriteAllText("$Scripts\Doc Post.config", $text, (New-Object Text.UTF8Encoding $false))
+}
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in $Icons) {
+  $link = $shell.CreateShortcut((Join-Path $folder 'Doc Post.lnk'))
+  $link.TargetPath = "$own\Scripts\pythonw.exe"
+  $link.Arguments = "`"$Target\start.py`""
+  $link.WorkingDirectory = $Target
+  $link.IconLocation = "$Target\Doc Post.ico"
+  $link.Description = 'The sound of a documentary film in one go'
+  $link.Save()
+}
 
 & "$own\Scripts\python.exe" "$Target\start.py" --help | Out-Null
 if ($LASTEXITCODE) { throw 'The engine does not start.' }
@@ -38,5 +54,8 @@ if (-not $tools -and -not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
   Write-Warning 'ffmpeg is missing and Doc Post needs it. Install it with: winget install Gyan.FFmpeg'
 }
 Write-Host ''
-Write-Host 'Installed. In REAPER: Actions > Show action list > New action > Load ReaScript, and choose'
-Write-Host "  $Scripts\Doc Post.lua"
+Write-Host 'Installed. Open Doc Post from its icon, or drop a film on the icon.'
+if (Test-Path "$Scripts\Doc Post.lua") {
+  Write-Host 'To have it inside REAPER as well: Actions > Show action list > New action > Load ReaScript, and choose'
+  Write-Host "  $Scripts\Doc Post.lua"
+}

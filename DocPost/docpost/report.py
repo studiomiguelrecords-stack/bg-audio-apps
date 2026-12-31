@@ -28,16 +28,91 @@ TEXT = {"several-sequences": "В AAF има няколко секвенции. �
         "nested": "Вложена секвенция е разгъната на клиповете си, провери я",
         "not-cleaned": "Запис не можа да се изчисти, без да пострадат думи, и е оставен какъвто е",
         "double-mic": "Клипове със същия глас от втори микрофон, заглушени са",
-        "rendered-fades": "Pro Tools е записал фейдовете като отделни клипове"}
+        "rendered-fades": "Pro Tools е записал фейдовете като отделни клипове",
+        "left-out": "Звукови файлове, които не са използвани",
+        "mixed-already": "Имаше само видео, затова говор, музика и ефекти не могат да се разделят. Целият звук е леко почистен и "
+                         "докаран до нужната сила",
+        "picture-short": "Картината свършва преди звука (в секунди). Файловете са дълги колкото звука",
+        "nothing-to-hear": "Във филма няма звук за изнасяне", "no-mux": "Новият звук не можа да се сложи върху картината, ползвай WAV файла",
+        "out-silence": "Пълна тишина насред сцена", "out-clicks": "Щракване на срязано място",
+        "out-mono": "Тук звукът отслабва много в моно", "hard-line": "Репликата може да не се чува добре, над останалото е само с (LU)"}
+
+GRADE = {"pass": "Минава", "warn": "Провери", "fail": "Не минава", "info": "Не е проверено"}
+
+
+def _checks(made):
+    """(status, what, numbers) for each check of the finished files."""
+    out = []
+    for c in made.checks:
+        v, numbers = c.values, ""
+        if c.code == "tv-loudness":
+            what, numbers = "ТВ: сила -23 LUFS ±0,2", f"{v['own']:.1f} LUFS, втори измервател (ffmpeg) {v['other']:.1f}"
+        elif c.code == "tv-peak":
+            what, numbers = "ТВ: най-висок връх до -1 dBTP", f"{v['own']:.1f} dBTP, втори измервател {v['other']:.1f}"
+        elif c.code == "web-loudness":
+            what = f"YouTube: сила {v['target']:.0f} LUFS"
+            why = " По-силно би искало твърде много ограничаване." if v["target"] < -14 else ""
+            numbers = f"{v['own']:.1f} LUFS, втори измервател {v['other']:.1f}. Ограничаване до {v['limiting']:.1f} dB.{why}"
+        elif c.code == "web-peak":
+            what, numbers = "YouTube: връх до -1 dBTP", f"{v['own']:.1f} dBTP" + (" след AAC" if v["coded"] else ", без видео няма AAC за мерене")
+        elif c.code == "speech-level":
+            what, numbers = "Говор спрямо целия филм", f"говорът е {v['speech']:.1f} LUFS, разлика {v['gap']:+.1f} LU (граница 5)"
+        elif c.code == "range":
+            what, numbers = "Разлика тихо-силно (LRA)", f"{v['own']:.1f} LU (над 15 е трудно за вкъщи)"
+        elif c.code == "stems":
+            what = "Отделните писти дават целия микс"
+            numbers = f"остатък {v['full']:.0f} dB, за DME {v['dme']:.0f} dB" if v else "няма отделни писти: звукът дойде смесен"
+        elif c.code == "no-narrator":
+            what = "В DME няма диктор"
+            numbers = f"остатък {v['own']:.0f} dB" if v else "не е намерен диктор. Ако има, сложи клиповете му в Narration"
+        elif c.code == "length":
+            what, numbers = "Дължина и начало като картината", _length(v["seconds"]) + (f", различни: {v['wrong']}" if v["wrong"] else "")
+        elif c.code == "out-sync":
+            what = "Синхрон на готовия файл"
+            numbers = "звукът на монтажиста не съвпада с видеото, виж горе" if v.get("before") else \
+                f"най-голямо отклонение {v['worst']:.1f} ms на {v['count']} места (граница 5)" if v else "няма с какво да се сравни"
+        else:
+            what = {"clipping": "Без прегряване", "silence": "Без пълна тишина насред сцена", "clicks": "Без щраквания на срязванията",
+                    "mono": "Звучи и в моно", "words": "Репликите стоят над музиката и ефектите"}[c.code]
+            n = v["count"]
+            numbers = f"{n} места, виж списъка" if n else ""
+        out.append((c.status, what, numbers))
+    order = {"fail": 0, "warn": 1, "info": 2, "pass": 3}
+    return sorted(out, key=lambda x: order[x[0]])
+
+
+def _made(made, timeline):
+    import os
+    e = html.escape
+    m = made.mix
+    out = ["<h2>Готовите файлове</h2>"]
+    names = {"VIDEO": "Филмът с новия звук", "TV": "Микс за телевизия", "WEB": "Микс за YouTube", "DX": "Говор без диктор", "MX": "Музика",
+             "FX": "Ефекти", "VO": "Диктор", "DME": "Всичко без диктор, за чужбина", "CUES": "Списък на музиката"}
+    out.append("<table>" + "".join(f"<tr><td>{names[k]}<td>{e(os.path.relpath(made.files[k], made.folder))}</tr>"
+                                   for k in names if k in made.files) + "</table>")
+    out.append("<h2>Проверка на готовите файлове</h2><table>" + "".join(
+        f"<tr><td class={'error' if s == 'fail' else 'warn' if s == 'warn' else 'note' if s == 'info' else 'ok'}>{GRADE[s]}<td>{e(what)}<td>{e(n)}</tr>"
+        for s, what, n in _checks(made)) + "</table>")
+    lines = []
+    for key, text_ in (("MX", "Музиката под речта е свалена с около {:.0f} dB"), ("FX", "Ефектите под речта са свалени с около {:.0f} dB"),
+                       ("DME", "Всичко под диктора е свалено с около {:.0f} dB")):
+        if m.lowered.get(key, 0) >= 0.5:
+            lines.append(text_.format(m.lowered[key]))
+    if lines:
+        out += ["<h2>Микс</h2>", _list(lines)]
+    if made.cues:
+        out.append("<h2>Музика</h2><table><tr><th>Начало<th>Край<th>Дължина<th>Какво</tr>" + "".join(
+            f"<tr><td>{a}<td>{b}<td>{n}<td>{e(title)}</tr>" for _, a, b, n, title, _ in made.cues[:60]) + "</table>")
+    return out
 
 
 STYLE = """body{font:16px/1.5 "Segoe UI",sans-serif;max-width:900px;margin:32px auto;padding:0 20px;color:#222}
 h1{font-size:26px}h2{font-size:19px;margin-top:28px}table{border-collapse:collapse;width:100%}
 td,th{border-bottom:1px solid #ddd;padding:6px 10px 6px 0;text-align:left;vertical-align:top}
-.error{color:#b3261e;font-weight:600}.note{color:#666}"""
+.error{color:#b3261e;font-weight:600}.note{color:#666}.warn{color:#9a5b00;font-weight:600}.ok{color:#1d7a3a}"""
 
 
-def write(timeline, sync, path, speech=None):
+def write(timeline, sync, path, speech=None, made=None):
     e = html.escape
     drop = " drop-frame" if timeline.drop else ""
     files = len({s.media for _, c in timeline.clips() for s in c.sources})
@@ -47,7 +122,10 @@ def write(timeline, sync, path, speech=None):
              f"Писти: {len(timeline.tracks)}, клипове: {sum(counts.values())}, файлове: {files}",
              "Подредени като: " + ", ".join(f"{ROLE_BG[r]} {counts[r]}" for r in ROLES if counts[r])]
     out = [f"<!doctype html><html lang=bg><meta charset=utf-8><title>Doc Post: {e(timeline.name)}</title>",
-           f"<style>{STYLE}</style><h1>Doc Post: {e(timeline.name)}</h1>", _list(facts), "<h2>Синхрон</h2>"]
+           f"<style>{STYLE}</style><h1>Doc Post: {e(timeline.name)}</h1>", _list(facts)]
+    if made and made.files:
+        out += _made(made, timeline)
+    out.append("<h2>Синхрон на това, което дойде</h2>")
     head, details = _sync(sync)
     out += [f"<p{' class=error' if sync.status == 'failed' else ''}>{e(head)}</p>", _list(details)]
     if speech and speech.clips:
@@ -68,7 +146,10 @@ def write(timeline, sync, path, speech=None):
                 _list([f"{' '.join(x for x in (_tc(timeline, i), i.track, text(i)) if x)}" for i in notes])]
     done = "Говорът е почистен и изравнен. Музиката и ефектите са както ги е пратил монтажистът. " if speech and speech.clips else \
         "Звукът не е чистен и изравняван. "
-    out.append(f"<p class=note>{done}Миксът още не е правен. Оригиналната подредба е в сесията, заглушена.</p></html>")
+    mixed = "Миксът е направен по измервания. Изслушай го, преди да го предадеш. " if made and made.files else "Миксът не е правен. "
+    if mixed and made and made.files:
+        done = "Всяко решение е линия за сила в сесията и може да се мести. "
+    out.append(f"<p class=note>{done}{mixed}Оригиналната подредба е в сесията, заглушена.</p></html>")
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(x for x in out if x))
 
@@ -84,7 +165,7 @@ def _speech(s):
     if s.unfilled:
         lines.append(f"Паузи, за които няма чист звук от стаята: {s.unfilled}")
     if s.listen:
-        lines.append("За сравнение: папка Listen, файлове „Speech 1 before“ и „Speech 2 after“, еднакво силни")
+        lines.append("За сравнение: папка Listen, файлове „1 before“ и „2 after“, еднакво силни")
     return lines
 
 
@@ -92,6 +173,7 @@ def _recordings(s):
     rows = []
     for role, name, channel, f in s.regions:
         fixed = [x for x in (f"брум {f.hum:.0f} Hz" if f.hum else "", f"щраквания: {f.clicks}" if f.clicks else "",
+                             f"записът е прегрял на {f.clipped} места, това не се поправя" if f.clipped > 2 else "",
                              "оставен какъвто е" if f.kept_original else "") if x]
         noise = f"{f.noise_before:.0f} → {f.noise_after:.0f} dB" if f.noise_before > -100 else "няма паузи"
         rows.append(f"<tr><td>{html.escape(name)}{f', канал {channel}' if channel else ''}<td>{ROLE_BG[role]}<td>{noise}"

@@ -18,13 +18,13 @@ SR = 16000
 
 # Whole words, or beginnings of words when they end in "*". Order matters: the first match wins.
 HINTS = (
-    ("VO", "vo voiceover voice-over narr* narrator commentary диктор* дикт глас-зад надпис задкадр* озвуч* дублаж vo1 vo2"),
-    ("AR", "archive* archiv* arch архив* хроника"),
-    ("MX", "mx music* muz* mus score song* soundtrack музик* муз песен песни саундтрак"),
+    ("VO", "vo voiceover voice-over narr* narrator commentary диктор* дикт diktor* глас-зад надпис задкадр* озвуч* дублаж vo1 vo2"),
+    ("AR", "archive* archiv* arch архив* хроника arhiv* hronika"),
+    ("MX", "mx music* muz* mus score song* soundtrack музик* муз muzik* pesen песен песни саундтрак"),
     ("FX", "fx sfx sound-fx effect* amb ambien* atmos* foley nat natsound whoosh* room-tone roomtone ефект* еф "
-           "атмос* амби* шум* интершум* фон"),
+           "efekt* atmosfer* shum* атмос* амби* шум* интершум* фон"),
     ("DX", "dx dial* dia dlg interview* int intv sync sot boom lav lavalier радио-микрофон интервю* инт синхрон* "
-           "синх диалог* реч петличка пушка"),
+           "синх диалог* реч intervyu* intervu* intervju* sinhron* rech петличка пушка"),
 )
 
 

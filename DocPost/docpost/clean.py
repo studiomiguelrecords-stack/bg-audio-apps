@@ -33,6 +33,8 @@ class Findings:
     hum: float = 0.0                    # Hz of the mains, 0 if there is none
     clicks: int = 0
     kept_original: bool = False
+    reduced: float = 0.0                # dB that the noise was allowed to go down
+    clipped: int = 0                    # places where the recording itself is cut off flat
     tone: np.ndarray | None = field(default=None, repr=False)   # dB per TONE_BANDS
 
 
@@ -338,6 +340,36 @@ def treat(x, sr, noise, per, speech, treatment: Treatment, match=None):
         return (gains * eq).astype(np.float32)
 
     return s.run(x, work)
+
+
+# An average voice in thirds of an octave (Byrne et al. 1994, both sexes), as density like `tone`.
+_VOICE = np.array([57.7, 56.8, 60.2, 60.3, 59.0, 62.1, 62.1, 60.5, 56.8, 53.7, 53.0, 52.0, 48.7, 48.1, 46.8, 45.6, 44.5, 44.3, 43.7, 43.4])
+USUAL_VOICE = _VOICE - 10 * np.log10(TONE_BANDS)
+
+
+def unusual(tone, most=3.0, allowed=5.0):
+    """dB per TONE_BANDS that take the worst off a muffled or boomy recording. Voices differ, so most get nothing."""
+    off = (tone - tone[3:15].mean()) - (USUAL_VOICE - USUAL_VOICE[3:15].mean())
+    off = np.convolve(np.pad(off, 2, mode="edge"), [0.1, 0.2, 0.4, 0.2, 0.1], "valid")
+    fix = -np.sign(off) * np.maximum(0, np.abs(off) - allowed)
+    fix[TONE_BANDS > 8500] = np.minimum(fix[TONE_BANDS > 8500], 0)       # up there is more hiss than voice
+    return np.clip(fix, -most, most)
+
+
+def count_clipped(x, sr):
+    """Places where at least four samples in a row stand flat at the recording's own maximum."""
+    count = 0
+    for c in range(x.shape[1]):
+        v = np.abs(x[:, c])
+        top = v.max() if len(v) else 0
+        if top < 0.5:
+            continue
+        for a, b in segments((v > top * 0.998), 1 / sr, 0.01):
+            i, j = int(round(a * sr)), int(round(b * sr))
+            flat = v[i:j] > top * 0.998
+            run = np.diff(np.flatnonzero(np.concatenate([[True], ~flat, [True]]))) - 1
+            count += bool(run.max() >= 4)
+    return count
 
 
 def level_db(x):

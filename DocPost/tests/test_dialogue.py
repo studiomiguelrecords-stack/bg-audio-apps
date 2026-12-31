@@ -232,3 +232,57 @@ def test_finished_sessions_keep_their_files(tmp_path):
     assert _speech_folder(str(tmp_path)).endswith("Speech")
     (tmp_path / "a.rpp").write_text('FILE "Media\\Speech\\x clean.wav"')
     assert _speech_folder(str(tmp_path)).endswith("Speech 2")
+
+
+def test_worse_recordings_are_cleaned_further(voice, tmp_path):
+    """A noisy one goes down more than a quiet one, and no word gets lost in either."""
+    reduced = {}
+    for name, noise in (("good", -60), ("bad", -37)):
+        folder = str(tmp_path / name)
+        os.makedirs(folder)
+        x = voice * 0.5 + room(len(voice), noise)
+        path = os.path.join(folder, "a.wav")
+        sf.write(path, x, SR, subtype="PCM_24")
+        t = Timeline("t", fps=F(25), length=F(20), media={"a": Media("a", "a.wav", sample_rate=SR, channels=1, bits=24, path=path,
+                                                                    duration=F(len(x), SR))})
+        t.tracks = [Track("A1", 1, [Clip(F(0), F(20), F(1), [Source("a", 0)], role="DX", confidence=1.0)])]
+        _, result = dialogue.work(t, os.path.join(folder, "Media", "Speech"))
+        found = result.regions[0][3]
+        assert not found.kept_original
+        reduced[name] = found.reduced
+        assert result.talk and all(b > a for a, b, _ in result.talk)
+    assert reduced["good"] == 6 and reduced["bad"] > 7, reduced
+
+
+def test_only_strange_voices_are_corrected():
+    usual = clean.USUAL_VOICE + np.random.default_rng(1).normal(0, 1.5, 20)
+    assert np.abs(clean.unusual(usual)).max() < 0.5
+    muffled = usual - np.clip((np.log2(clean.TONE_BANDS / 1000)) * 6, 0, 18)
+    fix = clean.unusual(muffled)
+    assert 1 < fix.max() <= 3 and fix[clean.TONE_BANDS > 8500].max() <= 0
+
+
+def test_a_take_of_many_minutes(voice, tmp_path):
+    """One clip through the whole film is worked on in parts, and nobody hears where they meet."""
+    x = np.tile(voice * 0.5, 10)[:450 * SR] + room(450 * SR, -50)
+    path = str(tmp_path / "long.wav")
+    sf.write(path, x, SR, subtype="PCM_24")
+    t = Timeline("t", fps=F(25), length=F(450), media={"a": Media("a", "long.wav", sample_rate=SR, channels=1, bits=24, path=path,
+                                                                 duration=F(450))})
+    t.tracks = [Track("A1", 1, [Clip(F(0), F(450), F(0), [Source("a", 0)], role="DX", confidence=1.0, fade_in=F(1),
+                                     envelope=[(F(0), 1.0), (F(450), 0.5)])])]
+    edited, result = dialogue.work(t, str(tmp_path / "Media" / "Speech"))
+    parts = sorted((c for tr in edited.tracks for c in tr.clips if c.reason != "room tone"), key=lambda c: c.start)
+    assert len(t.tracks[0].clips) == 1 and len(parts) == 2
+    assert not any(f.kept_original for *_, f in result.regions)
+    for a, b in zip(parts, parts[1:]):
+        at = float(a.end)
+        assert a.end > b.start
+        mix = mixdown(edited, SR, at - 1, 2)[:, 0]
+        was = mixdown(t, SR, at - 1, 2)[:, 0]
+        assert abs(lag(mix, was)) <= 1
+        assert clean.repair_clicks(mix[:, None], SR)[1] == 0
+        # The room stays as loud across the seam as next to it.
+        step = SR // 50
+        near = [clean.level_db(mix[i:i + step]) for i in range(SR - 5 * step, SR + 5 * step, step)]
+        assert max(near) - min(near) < 9, near

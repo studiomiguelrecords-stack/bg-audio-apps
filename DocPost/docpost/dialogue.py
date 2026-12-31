@@ -9,13 +9,13 @@ import copy
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
 import numpy as np
 import soundfile as sf
 
-from . import clean
+from . import clean, intake
 from .model import Clip, Media, Source, Timeline, Track
 from .render import mixdown, read_clip
 
@@ -25,6 +25,9 @@ MOST_CHANGE = {"VO": 20.0, "DX": 20.0, "AR": 8.0}
 PHRASE_CHANGE = {"VO": 3.0, "DX": 4.0, "AR": 2.0}
 PEAK = -3.0                 # dBFS that no levelled clip goes above
 HANDLE = 5.0                # seconds of source around what is used
+LONGEST_REGION = 300.0      # seconds that are held in memory at once
+NOISY = 24.0                # dB between speech and noise below which the noise goes down further
+DEEPER = 4.0                # dB more, for the worst recordings
 LONGEST_GAP = 8.0           # a longer pause is another scene
 TONE_TRACK = "Room tone"
 EDGE = Fraction(1, 200)     # 5 ms: a cut without a fade clicks
@@ -44,6 +47,7 @@ class Region:
     noise: tuple = ()
     findings: clean.Findings | None = None
     usual: float = -120.0   # loudness of all speech in it
+    end_of_file: int = 0
 
 
 @dataclass
@@ -57,6 +61,7 @@ class Result:
     unfilled: int = 0
     muted_doubles: int = 0
     listen: tuple = ()
+    talk: list = field(default_factory=list)            # (start, end, role) of everything that is said, in film seconds
 
 
 def work(timeline: Timeline, folder: str, progress=lambda f, m: None):
@@ -65,6 +70,7 @@ def work(timeline: Timeline, folder: str, progress=lambda f, m: None):
     edited = copy.copy(timeline)
     edited.tracks = copy.deepcopy(timeline.tracks)
     edited.media = timeline.media                       # shared: the project needs both sets
+    intake.cut_long(edited)
     clips = [(t, c) for t in edited.tracks for c in t.clips
              if c.role in SPEECH and c.sources and timeline.media[c.sources[0].media].path]
     result.clips = len(clips)
@@ -93,11 +99,25 @@ def work(timeline: Timeline, folder: str, progress=lambda f, m: None):
     progress(0.93, "Filling the pauses")
     _soften_edges(edited, clips)
     _fill(edited, clips, folder, result)
+    result.talk = _talk(edited, clips)
     for _, clip in clips:
         del clip.region, clip.track_gain
     progress(0.96, "Writing files to compare")
     result.listen = _listen(timeline, edited, os.path.join(os.path.dirname(os.path.dirname(folder)), "Listen"))
     return edited, result
+
+
+def _talk(edited, clips):
+    """Who is heard when: phrases of every clip that plays."""
+    out = []
+    for track, clip in clips:
+        if clip.mute or track.mute:
+            continue
+        t, p = _clip_curve(edited, clip)
+        step = clean.VAD_STEP / clean.VAD_SR / float(clip.rate)
+        first = float(clip.start) + (t[0] - step / 2 if len(t) else 0)
+        out += [(first + a, first + b, clip.role) for a, b in clean.segments(p > 0.5, step, 0.4, 0.25)]
+    return sorted(out)
 
 
 # ---------------------------------------------------------------- cleaning
@@ -118,11 +138,13 @@ def _regions(timeline, clips):
         frames = sf.info(timeline.media[key].path).frames
         joined = []
         for a, b in sorted((max(0, a), min(frames, b)) for a, b in spans):
-            if joined and a <= joined[-1][1] + 10 * timeline.media[key].sample_rate:
+            rate = timeline.media[key].sample_rate
+            if joined and a <= joined[-1][1] + 10 * rate and (max(b, joined[-1][1]) - joined[-1][0] <= LONGEST_REGION * rate
+                                                              or b <= joined[-1][1]):
                 joined[-1][1] = max(joined[-1][1], b)
             else:
                 joined.append([a, b])
-        out += [Region(key, channel, role, a, b) for a, b in joined if b > a]
+        out += [Region(key, channel, role, a, b, end_of_file=frames) for a, b in joined if b > a]
     return out
 
 
@@ -132,7 +154,10 @@ def _region_of(regions, clip, timeline):
     at = float(clip.offset + clip.length * clip.rate / 2) * m.sample_rate
     channel = s.channel if m.channels != 1 else 0
     fitting = [r for r in regions if (r.media, r.channel, r.role) == (s.media, channel, clip.role)]
-    return min(fitting, key=lambda r: 0 if r.start <= at <= r.end else min(abs(at - r.start), abs(at - r.end)))
+    # Long material is split into parts that overlap: take the one that holds the whole clip.
+    begin, end = float(clip.offset) * m.sample_rate, float(clip.offset + clip.length * clip.rate) * m.sample_rate
+    return min(fitting, key=lambda r: (max(0, r.start - begin) + max(0, min(end, r.end_of_file) - r.end),
+                                       abs(at - (r.start + r.end) / 2)))
 
 
 def _load(timeline, region):
@@ -152,7 +177,9 @@ def _clean(timeline, regions, folder, progress, result):
         region, length = item
         sr = timeline.media[region.media].sample_rate
         treatment = clean.TREATMENTS[region.role]
-        sound, region.speech, region.findings = clean.prepare(_load(timeline, region), sr, treatment, SpeechDetector())
+        raw = _load(timeline, region)
+        sound, region.speech, region.findings = clean.prepare(raw, sr, treatment, SpeechDetector())
+        region.findings.clipped = clean.count_clipped(raw, sr)
         noise, per, region.findings.tone, curve = clean.analyse(sound, sr, region.speech)
         region.noise = (noise, per, curve)
         temp[id(region)] = os.path.join(folder, f"part {regions.index(region)}.tmp.npy")
@@ -168,20 +195,28 @@ def _clean(timeline, regions, folder, progress, result):
         before = _load(timeline, region)
         sound = np.load(temp[id(region)])
         os.remove(temp[id(region)])
-        after = clean.treat(sound, sr, *region.noise, treatment, matches.get(id(region)))
-        region.noise = ()
-        reach = treatment.noise_db + treatment.match_db + 1.5
-        if len(after) != len(before) or not np.isfinite(after).all() or not clean.is_safe(before, after, region.speech, sr, reach):
+        talk = _talk_samples(region.speech, sr, len(before))
+        stands_out = clean.level_db(before[talk]) - region.findings.noise_before if talk.any() else NOISY
+        deeper = float(np.clip((NOISY - stands_out) / 2, 0, DEEPER)) if region.role != "AR" else 0.0
+        # As far as the words allow: if one would suffer, the same again more carefully.
+        for noise_db in dict.fromkeys((treatment.noise_db + deeper, treatment.noise_db, treatment.noise_db / 2)):
+            gentle = replace(treatment, noise_db=noise_db)
+            after = clean.treat(sound, sr, *region.noise, gentle, matches.get(id(region)))
+            reach = noise_db + treatment.match_db + 1.5
+            if len(after) == len(before) and np.isfinite(after).all() and clean.is_safe(before, after, region.speech, sr, reach):
+                region.findings.reduced = noise_db
+                break
+        else:
             after, region.findings.kept_original = before, True
+        region.noise = ()
         quiet = clean.quiet_samples(region.speech, sr, len(after))
         region.findings.noise_after = clean.level_db(after[quiet]) if quiet.any() else -120.0
-        talk = _talk_samples(region.speech, sr, len(after))
         region.usual = _loud(after, sr, talk) if talk.any() else -120.0
         region.key = _store(timeline, media, region, after, sr, folder)
         done[0] += length
         progress(0.55 + 0.3 * (done[0] - total) / total, f"Cleaning {media.name}")
 
-    workers = max(1, min(4, (os.cpu_count() or 2) // 2))
+    workers = max(1, min(4, (os.cpu_count() or 2) // 2, int(_free_memory() / 1.5e9)))    # each part needs about 1.2 GB
     jobs = sorted(zip(regions, seconds), key=lambda x: -x[1])
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(first, jobs))
@@ -190,11 +225,29 @@ def _clean(timeline, regions, folder, progress, result):
     result.regions = [(r.role, timeline.media[r.media].name, r.channel, r.findings) for r in regions]
 
 
+def _free_memory():
+    """Bytes that can be used without slowing the computer down."""
+    import ctypes
+    try:
+        state = (ctypes.c_ulonglong * 8)()
+        ctypes.cast(state, ctypes.POINTER(ctypes.c_ulong))[0] = ctypes.sizeof(state)
+        return state[2] if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)) else 4e9
+    except AttributeError:
+        return 4e9                      # not Windows
+
+
 def _matches(regions, seconds):
-    """Recordings of one role move towards the tone that most of it has. Half of the way, and never far."""
+    """Recordings of one role move towards the tone that most of it has. Half of the way, and never far.
+
+    What is far from any voice, muffled or boomy, moves a little towards a usual one as well.
+    """
     out = {}
     for role in ("VO", "DX"):
         known = [r for r in regions if r.role == role and r.findings.tone is not None]
+        for r in known:
+            fix = clean.unusual(r.findings.tone)
+            if np.abs(fix).max() > 0.5:
+                out[id(r)] = fix
         if len({(r.media, r.channel) for r in known}) < 2:
             continue
         shape = {id(r): r.findings.tone - r.findings.tone[3:15].mean() for r in known}
@@ -202,7 +255,7 @@ def _matches(regions, seconds):
         most = clean.TREATMENTS[role].match_db
         for r in known:
             move = np.convolve(np.pad(middle - shape[id(r)], 2, mode="edge"), [0.1, 0.2, 0.4, 0.2, 0.1], "valid")
-            out[id(r)] = np.clip(0.5 * move, -most, most)
+            out[id(r)] = np.clip(0.5 * move + out.get(id(r), 0), -most, most)
     return out
 
 
@@ -300,6 +353,11 @@ def _same_voice(timeline, a, b, sr=16000):
 def _level(timeline, clip, result, sr=48000):
     """Brings a clip to the target, and the phrases inside it closer to each other with a line that can be edited."""
     before = _clip_loudness(timeline, clip)
+    if clip.finished:                                   # music is in it too: speech can't be moved alone
+        if before > -70:
+            result.before.setdefault(clip.role, []).append(before)
+            result.after.setdefault(clip.role, []).append(before)
+        return
     if before <= -70:
         # Hardly any speech: as much as the rest of this recording would need.
         change = TARGET - clip.region.usual - 20 * np.log10(max(clip.gain * clip.track_gain, 1e-3)) if clip.region.usual > -70 else 0.0
@@ -358,16 +416,37 @@ def _soften_edges(edited, clips):
                 more = _spare(clip, -1, CROSS) if cross else _free(clip, -1, min(left / 2, Fraction(1, 5)))
                 clip.start, clip.length, clip.offset = clip.start - more, clip.length + more, clip.offset - more * clip.rate
                 clip.envelope = [(t + more, v) for t, v in clip.envelope]
-                same = cross and line[i - 1].region is clip.region
+                same = cross and _same_sound(line[i - 1], clip)
                 clip.fade_in = min(2 * CROSS if cross and more else max(more, EDGE), clip.length / 4)
                 clip.fade_in_shape = "linear" if same else "power"
             if not clip.fade_out:
                 cross = right == 0 and id(line[i + 1]) in ours
                 more = _spare(clip, 1, CROSS) if cross else _free(clip, 1, min(right / 2, Fraction(1, 5)))
                 clip.length += more
-                same = cross and line[i + 1].region is clip.region
+                same = cross and _same_sound(line[i + 1], clip)
                 clip.fade_out = min(2 * CROSS if cross and more else max(more, EDGE), clip.length / 4)
                 clip.fade_out_shape = "linear" if same else "power"
+
+
+def _same_sound(a, b):
+    return (a.region.media, a.region.channel) == (b.region.media, b.region.channel)
+
+
+def soften_rest(edited):
+    """Hard cuts in music and effects get 5 ms, unless the sound simply goes on in the next clip."""
+    for track in edited.tracks:
+        line = sorted((c for c in track.clips if c.sources), key=lambda c: c.start)
+
+        def goes_on(a, b):
+            return a.end == b.start and a.rate == b.rate == 1 and a.sources[0].media == b.sources[0].media and \
+                a.sources[0].channel == b.sources[0].channel and abs(a.offset + a.length - b.offset) < Fraction(1, 48000)
+        for i, clip in enumerate(line):
+            if clip.role in SPEECH:
+                continue
+            if not clip.fade_in and not (i and goes_on(line[i - 1], clip)):
+                clip.fade_in = min(EDGE, clip.length / 4)
+            if not clip.fade_out and not (i + 1 < len(line) and goes_on(clip, line[i + 1])):
+                clip.fade_out = min(EDGE, clip.length / 4)
 
 
 def _spare(clip, side, wanted):

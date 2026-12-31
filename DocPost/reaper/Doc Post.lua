@@ -1,4 +1,4 @@
--- Doc Post: a folder with an AAF in, a sorted and checked session out.
+-- Doc Post: choose the film once, and get its finished sound with the session it was made in.
 -- The work is done by the Python engine; this window starts it and shows how far it is.
 
 local r = reaper
@@ -57,7 +57,7 @@ local function start_engine(command, extra)
                " --status " .. quote(status_file) .. (extra or "")
   -- -2: run in the background without a window and without waiting
   r.ExecProcess(line, -2)
-  screen = command == "scan" and "scanning" or "working"
+  screen = "working"
 end
 
 local function forget_status_file()
@@ -69,21 +69,20 @@ local function forget_status_file()
   status_file = nil
 end
 
-local function choose_folder()
-  local ok, path
-  if r.JS_Dialog_BrowseForFolder then
-    ok, path = r.JS_Dialog_BrowseForFolder("Folder with the AAF", folder)
-    ok = ok == 1
-  else
-    -- Without the js_ReaScriptAPI extension REAPER only offers a file dialog: pick the AAF itself.
-    ok, path = r.GetUserFileNameForRead(folder ~= "" and (folder .. "\\") or "", "Choose the AAF", "aaf")
-    if ok then path = path:match("^(.*)[\\/]") end
-  end
-  if ok and path and path ~= "" then
-    folder = path
-    r.SetExtState("DocPost", "folder", folder, true)
-    start_engine("scan")
-  end
+local function make_film(more)
+  start_engine("run", (more or "") .. (clean_speech and "" or " --no-clean"))
+end
+
+local function take(path)
+  folder = path                         -- the film: its AAF, its video or its folder
+  r.SetExtState("DocPost", "folder", folder, true)
+  make_film()
+end
+
+local function choose_film()
+  -- An empty filter shows every kind of file; the engine says so when it can't use one.
+  local ok, path = r.GetUserFileNameForRead(folder:match("^(.*[\\/])") or "", "Choose the film: its AAF or its video", "")
+  if ok and path ~= "" then take(path) end
 end
 
 -- Drawing ---------------------------------------------------------------------------------------
@@ -213,6 +212,10 @@ local function target_track(role, source)
     for i = 0, index - 1 do
       if track_name(r.GetTrack(0, i)):find("^ORIGINAL") then index = i break end
     end
+    -- Everything but the narrator lives inside the DME folder, so that it dips under the narrator.
+    for i = 0, r.CountTracks(0) - 1 do
+      if role[1] ~= "VO" and track_name(r.GetTrack(0, i)):find("^DME ") then index = i + 1 break end
+    end
     r.InsertTrackAtIndex(index, false)
     parent = r.GetTrack(0, index)
     r.GetSetMediaTrackInfo_String(parent, "P_NAME", role[1] .. " " .. role[2], true)
@@ -294,42 +297,21 @@ end
 local screens = {}
 
 function screens.start()
-  text(24, 70, "Choose the AAF the editor sent. Its folder may also hold the audio and the reference video.", 16, 180)
-  if button(24, 110, 200, 40, "Choose AAF...", 60, 110, 190) then choose_folder() end
-  if folder ~= "" and button(240, 110, 200, 40, "Use the last folder") then start_engine("scan") end
-  if folder ~= "" then text(24, 165, fit(folder, W - 48, 15), 15, 130) end
-  if role_folder(ROLES[1]) or role_folder(ROLES[2]) or role_folder(ROLES[4]) or role_folder(ROLES[5]) then
-    text(24, 215, "This project is a Doc Post session.", 16, 180)
-    if button(24, 245, 200, 34, "Correct the sorting") then screen, message = "sort", "" end
-  end
-end
-
-function screens.scanning()
-  text(24, 80, "Looking at the folder...", 19)
-end
-
-function screens.summary()
-  local y = 62
-  y = row(y, "Sequence", status.sequence)
-  y = row(y, "From", status.application)
-  y = row(y, "Start, length", (status.start or "") .. ",  " .. (status.length or "") .. ",  " .. (status.fps or "") .. " fps")
-  y = row(y, "Contents", (status.tracks or "0") .. " tracks, " .. (status.clips or "0") .. " clips, " .. (status.files or "0") .. " files")
-  y = row(y, "Tracks", status.names)
-  local video = (status.video or ""):match("[^\\/]+$")
-  y = row(y, "Video", video or "none, sync can't be checked", video and 225 or 190)
-  if tonumber(status.aafs or 1) > 1 then
-    y = row(y, "AAF used", (status.aaf or ""):match("[^\\/]+$") .. "  (newest of " .. status.aafs .. ")")
-  end
-  if tonumber(status.missing or 0) > 0 then
-    y = row(y, "Missing", status.missing .. " audio files. Start will list them.")
-  end
-  text(24, H - 112, "The editor's files are only read. Results go to a \"Doc Post\" folder next to them.", 15, 140)
-  if button(24, H - 74, 180, 42, "Start", 60, 140, 80) then start_engine("run", clean_speech and "" or " --no-clean") end
-  if button(416, H - 74, 180, 42, clean_speech and "Clean speech: on" or "Clean speech: off") then
+  text(24, 66, "Choose the film. The rest is done for you.", 20)
+  wrap(24, 100, "The editor's AAF with its sound and video in the same folder, or just the video. You can also drop the film or its folder here. The files are only read.",
+       W - 48, 16, 180)
+  if button(24, 172, 200, 46, "Choose the film", 200, 140, 40) then choose_film() end
+  if folder ~= "" and button(240, 172, 200, 46, "The last film again") then make_film() end
+  if folder ~= "" then text(24, 228, fit(folder, W - 48, 15), 15, 130) end
+  if button(24, 262, 200, 34, clean_speech and "Mix the film: on" or "Mix the film: off") then
     clean_speech = not clean_speech
     r.SetExtState("DocPost", "clean", clean_speech and "1" or "0", true)
   end
-  if button(220, H - 74, 180, 42, "Choose another...") then choose_folder() end
+  text(240, 270, clean_speech and "Cleans the speech, mixes and exports" or "Only sorts the clips and checks sync", 15, 150)
+  if role_folder(ROLES[1]) or role_folder(ROLES[2]) or role_folder(ROLES[4]) or role_folder(ROLES[5]) then
+    text(24, 320, "This project is a Doc Post session.", 16, 180)
+    if button(24, 346, 200, 34, "Correct the sorting") then screen, message = "sort", "" end
+  end
 end
 
 function screens.working()
@@ -341,6 +323,7 @@ function screens.working()
   gfx.rect(24, 120, (W - 48) * math.max(0, math.min(1, p)), 22, 1)
   text(24, 152, fit(status.message or "", W - 48, 15), 15, 150)
   local s = math.floor(r.time_precise() - started)
+  -- Dropping a film while another is made would start two.
   text(24, 180, string.format("%d:%02d", s // 60, s % 60), 15, 150)
   if button(24, H - 74, 180, 42, "Cancel", 150, 70, 64) then
     local f = io.open(status_file .. ".cancel", "w")
@@ -356,8 +339,8 @@ function screens.missing()
     text(40, y, fit(name, W - 80, 16), 16, 200)
     y, shown = y + 22, shown + 1
   end
-  text(24, H - 104, "Put them anywhere in the AAF's folder and try again.", 16, 170)
-  if button(24, H - 74, 150, 42, "Try again", 60, 110, 190) then start_engine("run", clean_speech and "" or " --no-clean") end
+  text(24, H - 104, "Put them anywhere in the film's folder and try again.", 16, 170)
+  if button(24, H - 74, 150, 42, "Try again", 60, 110, 190) then make_film() end
   if button(188, H - 74, 150, 42, "Copy the list") then
     if r.CF_SetClipboard then
       r.CF_SetClipboard((status.names or ""):gsub("|", "\r\n"))
@@ -365,39 +348,50 @@ function screens.missing()
       r.ShowConsoleMsg((status.names or ""):gsub("|", "\n") .. "\n")
     end
   end
-  if button(352, H - 74, 244, 42, "Go on, leave them silent") then start_engine("run", " --allow-missing" .. (clean_speech and "" or " --no-clean")) end
+  if button(352, H - 74, 244, 42, "Go on, leave them silent") then make_film(" --allow-missing") end
 end
 
+local function show(path) r.ExecProcess("explorer.exe " .. quote(path), -1) end
+
 function screens.done()
-  text(24, 60, "The session is ready", 22)
+  local made = (status.final or "") ~= ""
+  local bad = status.checks == "fail"
+  text(24, 60, not made and "The session is ready" or bad and "Finished, but not ready to deliver" or "The film's sound is finished", 22)
   local y = 98
-  local sync = {ok = "passed, largest error " .. (status.worst or "?") .. " ms", none = "NOT checked, see the report",
+  if made then
+    y = row(y, "Loudness", "TV " .. status.tv_loudness .. " LUFS,  YouTube " .. status.web_loudness .. " LUFS")
+    y = row(y, "Checks", bad and "NOT passed: " .. (status.failed or "") .. ". See the report" or
+            status.passed .. " passed" .. (status.warned ~= "0" and ", " .. status.warned .. " to look at" or ""), bad and 255 or 225)
+  end
+  local sync = {ok = "passed, largest error " .. (status.worst or "?") .. " ms", none = "not checked, see the report",
                 shifted = "passed after moving the video, largest error " .. (status.worst or "?") .. " ms",
                 failed = "FAILED, see the red markers"}
-  y = row(y, "Sync", sync[status.sync] or "", status.sync == "failed" and 255 or 225)
+  y = row(y, "Editor's sync", sync[status.sync] or "", status.sync == "failed" and 255 or 225)
   local counts = {}
   for _, role in ipairs(ROLES) do
     local n = status["role_" .. (role[1] == "?" and "unsorted" or role[1])] or "0"
     if n ~= "0" then counts[#counts + 1] = role[2] .. " " .. n end
   end
   y = row(y, "Clips", table.concat(counts, ", "))
-  if tonumber(status.cleaned or 0) > 0 then
-    y = row(y, "Speech", status.cleaned .. " clips cleaned and evened out, " .. (status.filled or "0") .. " pauses filled")
+  y = row(y, "To look at", (status.review or "0") .. ", each has a marker or a line in the report")
+  local x, line = 24, H - 172
+  local function place(label, red, green, blue)
+    local hit = button(x, line, 180, 42, label, red, green, blue)
+    x = x + 196
+    if x > 430 then x, line = 24, line + 54 end
+    return hit
   end
-  y = row(y, "To review", (status.review or "0") .. ", each has a marker or a line in the report")
-  if button(24, H - 124, 180, 42, "Open the session", 60, 140, 80) then
+  if (status.video or "") ~= "" and place("Watch the film", 200, 140, 40) then show(status.video) end
+  if place("Open the session", 60, 140, 80) then
     -- "noprompt:" is left out, so REAPER still asks about unsaved changes. A new tab keeps the current project.
     r.Main_OnCommand(40859, 0)
     r.Main_openProject(status.project)
     screen, message = "sort", ""
   end
-  if button(220, H - 124, 180, 42, "Read the report") then
-    r.ExecProcess("explorer.exe " .. quote(status.report), -1)
-  end
-  if (status.listen or "") ~= "" and button(416, H - 124, 180, 42, "Before and after") then
-    r.ExecProcess("explorer.exe " .. quote(status.listen), -1)
-  end
-  if button(24, H - 70, 180, 36, "Back") then screen = "start" end
+  if made and place("Open the files") then show(status.final) end
+  if place("Read the report") then show(status.report) end
+  if (status.listen or "") ~= "" and place("Before and after") then show(status.listen) end
+  if button(24, H - 58, 180, 36, "Back") then screen = "start" end
 end
 
 function screens.sort()
@@ -422,7 +416,7 @@ function screens.error()
 end
 
 local function poll()
-  if screen ~= "scanning" and screen ~= "working" then return end
+  if screen ~= "working" then return end
   local now = r.time_precise()
   if now - last_read < 0.15 then return end
   last_read = now
@@ -431,11 +425,10 @@ local function poll()
   if not s and now - started > 60 then
     s, status.message = "error", "The engine did not start. Run the installer again."
   end
-  if s == "scanned" then screen = "summary"
-  elseif s == "done" or s == "missing" then screen = s
+  if s == "done" or s == "missing" then screen = s
   elseif s == "cancelled" then screen, message = "error", "Stopped. Finished stages are kept, so the next start goes on from there."
   elseif s == "error" then screen, message = "error", status.message or "" end
-  if screen ~= "scanning" and screen ~= "working" then forget_status_file() end
+  if screen ~= "working" then forget_status_file() end
 end
 
 local function main()
@@ -449,8 +442,13 @@ local function main()
     gfx.quit()
     return
   end
-  W, H = math.max(gfx.w, 620), math.max(gfx.h, 400)
+  W, H = math.max(gfx.w, 620), math.max(gfx.h, 430)
   poll()
+  local ok, dropped = gfx.getdropfile(0)
+  if ok == 1 then
+    gfx.getdropfile(-1)
+    if screen ~= "working" then take(dropped) end
+  end
   local down = gfx.mouse_cap & 1 == 1
   clicked = mouse_was_down and not down
   mouse_was_down = down
@@ -468,6 +466,6 @@ gfx.init("Doc Post", W, H, 0, 200, 150)
 if test ~= "" then
   r.DeleteExtState("DocPost", "test_folder", false)
   folder = test
-  start_engine("scan")
+  make_film()
 end
 main()

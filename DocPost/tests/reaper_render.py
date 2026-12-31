@@ -24,6 +24,7 @@ def render(rpp, seconds, settings="", timeout=180):
         with open(ini, "w") as f:
             f.write("[REAPER]\naudiocloseinactive=1\nmultinst=1\nverchk=0\n[audioconfig]\nmode=4\ndummy_srate=48000\n")
     text = open(rpp, encoding="utf-8").read()
+    text = re.sub(r"\n  (RENDER_[A-Z0-9]+ [^\n]*|<RENDER_CFG\n[^>]*>)", "", text)       # the session has its own
     out = os.path.splitext(rpp)[0] + ".render"
     head = (f'  RENDER_FILE "{out}.wav"\n  RENDER_PATTERN ""\n  RENDER_FMT 0 2 48000\n  RENDER_1X 0\n'
             f'  RENDER_RANGE 0 0 {seconds} 0 1000\n  RENDER_RESAMPLE 10 0 1\n  RENDER_ADDTOPROJ 0\n'

@@ -25,6 +25,9 @@ class VideoInfo:
     has_audio: bool
     width: int = 0
     height: int = 0
+    picture: float = 0.0    # seconds of the picture alone
+    codec: str = ""
+    streams: int = 0        # of sound
 
 
 @dataclass
@@ -43,9 +46,11 @@ def probe(path: str) -> VideoInfo:
     video = next((s for s in data["streams"] if s["codec_type"] == "video"
                   and not s.get("disposition", {}).get("attached_pic")), None)
     rate = Fraction(video["r_frame_rate"]) if video and video.get("r_frame_rate", "0/0") != "0/0" else Fraction(0)
-    return VideoInfo(path, rate, float(data["format"].get("duration", 0)),
-                     any(s["codec_type"] == "audio" for s in data["streams"]),
-                     int(video.get("width", 0)) if video else 0, int(video.get("height", 0)) if video else 0)
+    length = float(data["format"].get("duration", 0))
+    return VideoInfo(path, rate, length, any(s["codec_type"] == "audio" for s in data["streams"]),
+                     int(video.get("width", 0)) if video else 0, int(video.get("height", 0)) if video else 0,
+                     float(video.get("duration", 0) or length) if video else 0.0, video.get("codec_name", "") if video else "",
+                     sum(s["codec_type"] == "audio" for s in data["streams"]))
 
 
 def reference_audio(path: str) -> np.ndarray:
@@ -65,7 +70,7 @@ def check(timeline: Timeline, video: str, progress=lambda f, m: None) -> SyncRes
              if not c.mute and not t.mute and c.sources and timeline.media[c.sources[0].media].path]
     for i, (track, clip) in enumerate(clips):
         progress(0.7 * i / max(1, len(clips)), "Reading clips")
-        data = read_clip(timeline, clip, SR).mean(axis=1)
+        data = _mono(timeline, clip)
         at = round(float(clip.start) * SR)
         n = min(len(data), len(mix) - at)
         mix[at:at + n] += data[:n]
@@ -101,6 +106,13 @@ def check(timeline: Timeline, video: str, progress=lambda f, m: None) -> SyncRes
         result.drift = float(np.median(slopes)) * total if slopes else 0.0
     result.status = "failed" if result.off else "shifted" if result.offset else "ok"
     return result
+
+
+def _mono(timeline, clip, part=20):
+    """A clip at 8 kHz, long ones in parts: an hour at full quality would fill the memory."""
+    if clip.rate != 1 or clip.length < 3 * part:
+        return read_clip(timeline, clip, SR).mean(axis=1)
+    return np.concatenate([read_clip(timeline, clip, SR, float(a), float(part)).mean(axis=1) for a in range(0, int(np.ceil(clip.length)), part)])
 
 
 def _loudest(data, n):

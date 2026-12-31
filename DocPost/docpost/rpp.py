@@ -10,14 +10,17 @@ from .roles import ROLE_NAMES, ROLES
 
 COLORS = {"VO": (214, 92, 140), "DX": (205, 78, 70), "AR": (178, 128, 84), "MX": (88, 168, 96), "FX": (74, 130, 200),
           "?": (190, 180, 70)}
+DME = "DME everything but the narrator"
 FADE_SHAPE = {"linear": 0, "power": 7, "log": 1}         # measured: 7 is a quarter sine (equal power)
 
 
-def write(timeline: Timeline, path: str, video: str = "", video_offset: float = 0.0, sample_rate=48000, edited=None):
+def write(timeline: Timeline, path: str, video: str = "", video_offset: float = 0.0, sample_rate=48000, edited=None, lines=None, length=0.0):
     """`video_offset` is how much later sound comes in the video than in the sequence.
 
     `edited` is what the role folders hold; the folder with the original always shows `timeline`.
+    `lines` are the mix from mix.session_lines: (gain per role, gain line per role). The DME folder and the master get theirs too.
     """
+    gains, curves = lines or ({}, {})
     w = _Writer()
     base = os.path.dirname(os.path.abspath(path))
     w.open('REAPER_PROJECT 0.1 "7.0/win64" 0')
@@ -28,6 +31,16 @@ def write(timeline: Timeline, path: str, video: str = "", video_offset: float = 
     w.line("PANLAW 1")
     w.line(f"SAMPLERATE {sample_rate} 1 0")
     w.line("TEMPO 120 4 4")
+    if lines:
+        # Render is ready to press after a change: the same length and format as the exported mix.
+        w.line('RENDER_FILE "Final from REAPER.wav"')
+        w.line("RENDER_FMT 0 2 48000")
+        w.line(f"RENDER_RANGE 0 {_n(max(0.0, -video_offset))} {_n(length)} 0 1000")
+        w.open("RENDER_CFG")
+        w.line("ZXZhdxgAAA==")
+        w.close()
+        w.line(f"MASTER_VOLUME {_n(gains.get('MASTER', 1.0))} 0 -1 -1 1")
+        w.envelope("MASTERVOLENV2", curves.get("MASTER"))
     _markers(w, timeline)
     if video:
         w.open("TRACK " + _guid())
@@ -35,11 +48,11 @@ def write(timeline: Timeline, path: str, video: str = "", video_offset: float = 
         w.line("VOLPAN 1 0 -1 -1 1")
         w.line("MUTESOLO 1 0 0")
         from .sync import probe
-        length = probe(video).duration
+        whole = probe(video).duration
         shift = max(0.0, video_offset)
         w.open("ITEM")
         w.line(f"POSITION {_n(max(0.0, -video_offset))}")
-        w.line(f"LENGTH {_n(max(0.1, length - shift))}")
+        w.line(f"LENGTH {_n(max(0.1, whole - shift))}")
         w.line("LOOP 0")
         w.line(f"IGUID {_guid()}")
         w.line(f"NAME {_q(os.path.basename(video))}")
@@ -47,12 +60,19 @@ def write(timeline: Timeline, path: str, video: str = "", video_offset: float = 
         w.source("VIDEO", _relative(video, base))
         w.close()
         w.close()
+    folders = []
     for role in ROLES:
         lanes = [(t, [c for c in t.clips if c.role == role and c.sources]) for t in (edited or timeline).tracks]
         lanes = [(t, clips) for t, clips in lanes if clips]
         if lanes:
-            _folder(w, f"{role} {ROLE_NAMES[role]}" if role != "?" else "? Unsorted", COLORS[role], timeline, lanes, base,
-                    prefix=role + " ")
+            folders.append((role, lanes))
+    inside = [f for f in folders if f[0] != "VO"] if lines else []
+    if inside:
+        # Everything but the narrator. Its line is the dip under the narrator; mute VO and that line for the version abroad.
+        _head(w, DME, (150, 150, 158), line=curves.get("DME"))
+    for i, (role, lanes) in enumerate(inside + [f for f in folders if f not in inside]):
+        _folder(w, f"{role} {ROLE_NAMES[role]}" if role != "?" else "? Unsorted", COLORS[role], timeline, lanes, base,
+                prefix=role + " ", gain=gains.get(role, 1.0), line=curves.get(role), closes=2 if i == len(inside) - 1 else 1)
     lanes = [(t, [c for c in t.clips if c.sources]) for t in timeline.tracks]
     _folder(w, "ORIGINAL from the editor (muted)", (110, 110, 110), timeline, [x for x in lanes if x[1]], base, mute=True)
     w.close()
@@ -72,18 +92,23 @@ def _timemode(t):
     return f"TIMEMODE 1 5 -1 {nominal} {kind} 0 -1"
 
 
-def _folder(w, name, color, timeline, lanes, base, prefix="", mute=False):
-    if not lanes:
-        return
+def _head(w, name, color, mute=False, gain=1.0, line=None):
     w.open("TRACK " + _guid())
     w.line(f"NAME {_q(name)}")
     w.line(f"PEAKCOL {_color(color)}")
-    w.line("VOLPAN 1 0 -1 -1 1")
+    w.line(f"VOLPAN {_n(gain)} 0 -1 -1 1")
     w.line(f"MUTESOLO {int(mute)} 0 0")
     w.line("ISBUS 1 1")
     w.line(f"BUSCOMP {int(mute)} 0 0 0 0")
     w.line("NCHAN 2")
+    w.envelope("VOLENV2", line)
     w.close()
+
+
+def _folder(w, name, color, timeline, lanes, base, prefix="", mute=False, gain=1.0, line=None, closes=1):
+    if not lanes:
+        return
+    _head(w, name, color, mute, gain, line)
     for i, (track, clips) in enumerate(lanes):
         channels = max([timeline.media[c.sources[0].media].channels if not c.sources[0].channel else 1 for c in clips])
         w.open("TRACK " + _guid())
@@ -91,7 +116,7 @@ def _folder(w, name, color, timeline, lanes, base, prefix="", mute=False):
         w.line(f"PEAKCOL {_color(color)}")
         w.line(f"VOLPAN {_n(track.gain)} {_n(0 if track.pan_envelope else track.pan)} -1 -1 1")
         w.line(f"MUTESOLO {int(track.mute)} 0 0")
-        w.line("ISBUS 2 -1" if i == len(lanes) - 1 else "ISBUS 0 0")
+        w.line(f"ISBUS 2 -{closes}" if i == len(lanes) - 1 else "ISBUS 0 0")
         w.line(f"NCHAN {max(2, channels + channels % 2)}")
         w.envelope("VOLENV2", track.envelope)
         w.envelope("PANENV2", [(t, -v) for t, v in track.pan_envelope])
