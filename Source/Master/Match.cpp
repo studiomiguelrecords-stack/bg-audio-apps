@@ -1,34 +1,13 @@
 #include "Match.h"
 
-#include <complex>
+#include "Fourier.h"
 
 namespace bgvl::master
 {
 namespace
 {
     constexpr int kFirst = 1, kLast = 26; ///< Bands that count for the match: 40 Hz to 12.5 kHz. Codecs cut off what lies above.
-    using Complex = std::complex<float>;
-
-    /// In place, radix 2.
-    void transform (std::vector<Complex>& x, const std::vector<Complex>& turns)
-    {
-        const auto n = x.size();
-        for (std::size_t i = 1, j = 0; i < n; ++i)
-        {
-            auto bit = n >> 1;
-            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) std::swap (x[i], x[j]);
-        }
-        for (std::size_t length = 2; length <= n; length <<= 1)
-            for (std::size_t start = 0; start < n; start += length)
-                for (std::size_t k = 0; k < length / 2; ++k)
-                {
-                    const auto a = x[start + k], b = x[start + k + length / 2] * turns[k * (n / length)];
-                    x[start + k] = a + b;
-                    x[start + k + length / 2] = a - b;
-                }
-    }
+    using Complex = Fourier::Complex;
 
     double meanGap (const Balance& a, const Balance& b) noexcept
     {
@@ -45,10 +24,9 @@ std::optional<Balance> listenToBalance (const Song& song, const std::atomic<bool
     // About a sixth of a second at any rate, so the bass is always read as finely.
     int size = 8192;
     while (size < 0.16 * song.rate) size *= 2;
-    std::vector<Complex> turns (static_cast<std::size_t> (size) / 2), x (static_cast<std::size_t> (size));
-    std::vector<float> window (static_cast<std::size_t> (size));
-    for (int i = 0; i < size / 2; ++i) { const double a = -2.0 * std::numbers::pi * i / size; turns[static_cast<std::size_t> (i)] = { static_cast<float> (std::cos (a)), static_cast<float> (std::sin (a)) }; }
-    for (int i = 0; i < size; ++i) window[static_cast<std::size_t> (i)] = static_cast<float> (0.5 - 0.5 * std::cos (2.0 * std::numbers::pi * i / size));
+    const Fourier fourier (size);
+    const auto window = Fourier::window (size);
+    std::vector<Complex> x (static_cast<std::size_t> (size));
 
     // Enough moments, spread over the whole song, for a long one to take no longer.
     const std::size_t moments = std::clamp<std::size_t> (song.length() / x.size(), 1, 1500);
@@ -61,7 +39,7 @@ std::optional<Balance> listenToBalance (const Song& song, const std::atomic<bool
         // Left as the real and right as the imaginary part: one transform for both.
         for (std::size_t i = 0; i < x.size(); ++i)
             x[i] = at + i < song.length() ? Complex { song.channels[0][at + i] * window[i], song.channels[1][at + i] * window[i] } : Complex {};
-        transform (x, turns);
+        fourier.transform (x);
         std::array<double, Balance::kBands> bands {};
         double power = 0.0;
         const double width = song.rate / size;

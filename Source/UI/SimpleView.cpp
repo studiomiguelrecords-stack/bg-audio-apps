@@ -8,51 +8,97 @@ namespace bgvl::ui
 {
 namespace
 {
-    constexpr int kDisplayHeight = 122, kButtonRow = 34, kTileHeight = 62, kGap = 10, kColumns = 5;
+    constexpr int kDisplayHeight = 128, kButtonRow = 32, kTileHeight = 52, kTileGap = 8, kGap = 10, kColumns = 5, kRowsShown = 3, kMixWidth = 206;
 }
 
 /// One style. A click is a finished sound.
 class SimpleView::StyleTile final : public juce::Button
 {
 public:
-    explicit StyleTile (const ChainPreset& preset) : Button (preset.name), direction (preset.direction)
+    explicit StyleTile (const ChainPreset& preset) : Button (preset.name), direction (preset.direction), genre (preset.genre), accent (colourOf (preset.genre))
     {
         setTooltip (preset.description);
+        words = (preset.name + " " + direction + " " + genre).toLowerCase();
+        star.setTitle ("Favourite: " + preset.name);
+        star.setTooltip ("Keep it among your favourites.");
+        addAndMakeVisible (star);
     }
+
+    /// Faint until the mouse is there, unless it is on.
+    struct Star final : juce::Button
+    {
+        Star() : Button ("Favourite") {}
+        void paintButton (juce::Graphics& g, bool over, bool) override
+        {
+            if (getToggleState()) drawStar (g, getLocalBounds().toFloat(), 7.0f, colour::gold, true);
+            else if (over || getParentComponent()->isMouseOver (true)) drawStar (g, getLocalBounds().toFloat(), 7.0f, over ? colour::gold : colour::textDim, false);
+        }
+    };
+    Star star;
+    juce::String id;     ///< Without the role.
+
+    static juce::Colour colourOf (const juce::String& genre)
+    {
+        static const juce::Colour colours[presets::kGenres] { juce::Colour (0xffff5d52), juce::Colour (0xffffc94d), juce::Colour (0xffff7ec3), juce::Colour (0xffb693ff), juce::Colour (0xffff8a57),
+                                                              juce::Colour (0xff4fd6a0), juce::Colour (0xff56c8ff), juce::Colour (0xff8f9bff), juce::Colour (0xffc9b28a) };
+        for (int i = 0; i < presets::kGenres; ++i) if (genre == presets::genreNames[i]) return colours[i];
+        return colour::gold;
+    }
+
+    const juce::String direction, genre;
+    juce::String words; ///< What the search looks in.
+
+private:
+    void resized() override { star.setBounds (getLocalBounds().removeFromRight (26).removeFromTop (26)); }
+
+    void paintButton (juce::Graphics& g, bool over, bool) override
+    {
+        const bool on = getToggleState();
+        const auto area = getLocalBounds().toFloat().reduced (1.0f);
+        g.setColour (on ? colour::panel.interpolatedWith (accent, 0.22f) : over ? colour::line : colour::raised);
+        g.fillRoundedRectangle (area, 9.0f);
+        g.setColour (on ? accent : juce::Colours::white.withAlpha (0.06f));
+        g.drawRoundedRectangle (area.reduced (0.5f), 9.0f, on ? 1.6f : 1.0f);
+        g.setColour (accent.withAlpha (on ? 1.0f : 0.75f));
+        g.fillRoundedRectangle (area.getX() + 9.0f, area.getY() + 12.0f, 3.0f, area.getHeight() - 24.0f, 1.5f);
+
+        auto label = getLocalBounds().withTrimmedLeft (21).withTrimmedRight (6);
+        g.setColour (colour::text);
+        g.setFont (font (15.5f, true));
+        g.drawFittedText (getName(), label.removeFromTop (29).withTrimmedTop (7).withTrimmedRight (16), juce::Justification::centredLeft, 1, 0.75f);
+        g.setColour (colour::textDim);
+        g.setFont (font (13.0f));
+        g.drawFittedText (direction, label.removeFromTop (17), juce::Justification::centredLeft, 1, 0.7f);
+    }
+
+    const juce::Colour accent;
+};
+
+/// The big one: press it, play the song, done.
+class SimpleView::MixButton final : public juce::Button
+{
+public:
+    MixButton() : Button ("Mix it all") {}
+    juce::String line;
+    bool busy = false;
 
 private:
     void paintButton (juce::Graphics& g, bool over, bool down) override
     {
-        const bool on = getToggleState();
-        const auto area = getLocalBounds().toFloat().reduced (1.5f).translated (0.0f, down ? 1.0f : 0.0f);
-        const auto base = on ? colour::gold.interpolatedWith (colour::raised, 0.80f) : over ? colour::raised.brighter (0.08f) : colour::raised;
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.fillRoundedRectangle (area.translated (0.0f, 2.0f), 7.0f);
-        g.setGradientFill ({ base.brighter (0.12f), 0.0f, area.getY(), base.darker (0.28f), 0.0f, area.getBottom(), false });
-        g.fillRoundedRectangle (area, 7.0f);
-        g.setColour (on ? colour::gold : juce::Colours::white.withAlpha (0.10f));
-        g.drawRoundedRectangle (area.reduced (0.5f), 7.0f, on ? 1.6f : 1.0f);
-
-        // A small lamp, as on a hardware selector.
-        const auto lamp = juce::Rectangle<float> (7.0f, 7.0f).withCentre ({ area.getX() + 14.0f, area.getY() + 21.0f });
-        if (on)
-        {
-            g.setGradientFill ({ colour::gold.withAlpha (0.55f), lamp.getCentreX(), lamp.getCentreY(), colour::gold.withAlpha (0.0f), lamp.getCentreX() + 13.0f, lamp.getCentreY(), true });
-            g.fillEllipse (lamp.expanded (10.0f));
-        }
-        g.setColour (on ? colour::gold.brighter (0.4f) : colour::background);
-        g.fillEllipse (lamp);
-
-        auto label = getLocalBounds().withTrimmedLeft (28).withTrimmedRight (8);
-        g.setColour (colour::text);
-        g.setFont (font (16.5f, true));
-        g.drawFittedText (getName(), label.removeFromTop (34).withTrimmedTop (8), juce::Justification::centredLeft, 1, 0.8f);
-        g.setColour (colour::textDim);
-        g.setFont (font (13.0f));
-        g.drawFittedText (direction, label.removeFromTop (18), juce::Justification::centredLeft, 1, 0.75f);
+        const auto area = getLocalBounds().toFloat().reduced (1.0f).translated (0.0f, down ? 1.0f : 0.0f);
+        const auto from = busy ? colour::raised : colour::gold, to = busy ? colour::raised : juce::Colour (0xffff7d4d);
+        g.setGradientFill ({ from.brighter (over ? 0.15f : 0.0f), area.getX(), area.getY(), to.brighter (over ? 0.15f : 0.0f), area.getRight(), area.getBottom(), false });
+        g.fillRoundedRectangle (area, 14.0f);
+        if (busy) { g.setColour (colour::gold); g.drawRoundedRectangle (area.reduced (1.0f), 13.0f, 2.0f); }
+        const auto ink = busy ? colour::text : juce::Colour (0xff1b1208);
+        auto text = getLocalBounds().reduced (10, 0);
+        g.setColour (ink);
+        g.setFont (font (25.0f, true));
+        g.drawFittedText (getButtonText(), text.removeFromTop (getHeight() * 3 / 5).withTrimmedTop (8), juce::Justification::centred, 1, 0.7f);
+        g.setFont (font (13.5f));
+        g.setColour (ink.withAlpha (0.8f));
+        g.drawFittedText (line, text.withTrimmedBottom (10), juce::Justification::centredTop, 1, 0.75f);
     }
-
-    const juce::String direction;
 };
 
 /// Switch, name and amount of one module. Hosted plugins get a button for
@@ -74,7 +120,6 @@ public:
         if (PluginProcessor::hasAmount (p.modules()[s].info().type))
         {
             amount.setTitle ("Amount of " + getName());
-            amount.getProperties().set ("metal", true);
             amount.setColour (juce::Slider::rotarySliderFillColourId, accent);
             amount.setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
             amount.setRange (0.0, 150.0);
@@ -197,12 +242,72 @@ private:
 SimpleView::SimpleView (PluginProcessor& p) : processor (p)
 {
     const auto& factory = presets::factoryChains();
+    const auto stars = presets::favourites();
     for (int i = 0; i < (int) factory.size(); i += presets::kRoles)
     {
         styles.push_back (std::make_unique<StyleTile> (factory[(std::size_t) i]));
         styles.back()->onClick = [this, style = i / presets::kRoles] { loadStyle (style, role); };
-        addAndMakeVisible (*styles.back());
+        styles.back()->id = factory[(std::size_t) i].id.upToFirstOccurrenceOf (".", false, false);
+        styles.back()->star.setToggleState (stars.contains (styles.back()->id), juce::dontSendNotification);
+        styles.back()->star.onClick = [this, tile = styles.back().get()]
+        {
+            const bool on = ! tile->star.getToggleState();
+            tile->star.setToggleState (on, juce::dontSendNotification);
+            presets::setFavourite (tile->id, on);
+            if (starred.getToggleState()) filterStyles();
+        };
+        shelf.addAndMakeVisible (*styles.back());
     }
+    browser.setViewedComponent (&shelf, false);
+    browser.setScrollBarsShown (true, false);
+    browser.setScrollBarThickness (8);
+    browser.getVerticalScrollBar().setColour (juce::ScrollBar::thumbColourId, colour::line.brighter (0.25f));
+    addAndMakeVisible (browser);
+    for (int i = 0; i <= presets::kGenres; ++i)
+    {
+        auto* const b = genres.add (new juce::TextButton (i == 0 ? "All" : presets::genreNames[i - 1]));
+        b->setTitle (i == 0 ? "All styles" : "Styles: " + b->getButtonText());
+        b->setColour (juce::TextButton::buttonOnColourId, i == 0 ? colour::text : StyleTile::colourOf (presets::genreNames[i - 1]));
+        b->setToggleState (i == 0, juce::dontSendNotification);
+        b->onClick = [this, i] { genre = i; filterStyles(); };
+        addAndMakeVisible (b);
+    }
+    starred.setTitle ("Only favourites");
+    starred.setTooltip ("Only the styles with your star.");
+    starred.setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    starred.setClickingTogglesState (true);
+    starred.onClick = [this] { filterStyles(); };
+    addAndMakeVisible (starred);
+    beatFile.setTitle ("Find the key of a beat file");
+    beatFile.setTooltip ("Finds the key of the song in the beat. You can also drop the file anywhere on this window.");
+    beatFile.onClick = [this] { if (onChooseBeat) onChooseBeat(); };
+    addChildComponent (beatFile);
+    search.setTitle ("Search styles");
+    search.setTextToShowWhenEmpty ("Search artist or style", colour::textDim);
+    search.setFont (font (15.0f));
+    search.setIndents (10, 7);
+    search.setColour (juce::TextEditor::backgroundColourId, juce::Colours::transparentBlack);
+    search.setColour (juce::TextEditor::textColourId, colour::text);
+    search.setColour (juce::TextEditor::outlineColourId, juce::Colours::transparentBlack); // Drawn in paint(), with round corners.
+    search.setColour (juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
+    search.setSelectAllWhenFocused (true);
+    search.onTextChange = [this] { filterStyles(); };
+    search.onEscapeKey = [this] { search.clear(); };
+    addAndMakeVisible (search);
+
+    mixButton = std::make_unique<MixButton>();
+    mixButton->setTooltip ("Pick a style, press this and play the song. In REAPER it brings in the vocals and the beat of the song by itself, so the other tracks need no plugin. Sets the levels, the timing, the key, the mix, the effects and the side-chain, in that order.");
+    mixButton->onClick = [this]
+    {
+        auto& all = processor.mixAll();
+        if (all.now() == MixAll::State::hearing) all.finish(); else if (all.isBusy()) all.cancel(); else all.start();
+        refreshMix();
+    };
+    addAndMakeVisible (*mixButton);
+    undoMix.setTooltip ("Puts everything back as it was before Mix it all.");
+    undoMix.onClick = [this] { processor.undoMixAll(); refreshMix(); refresh(); };
+    addChildComponent (undoMix);
+
     for (int r = 0; r < presets::kRoles; ++r)
     {
         auto* const b = roleButtons.add (new juce::TextButton (presets::roleNames[r]));
@@ -231,6 +336,16 @@ SimpleView::SimpleView (PluginProcessor& p) : processor (p)
     addChildComponent (*keyMenu);
     addChildComponent (*scaleMenu);
     for (auto* b : { &previous, &next, &ownButton, &saveButton, &addPlugin }) addAndMakeVisible (*b);
+    useKey.setTitle ("Use the key from the master");
+    useKey.setTooltip ("Sets the key and the scale to what BG Master Lab heard in the song.");
+    useKey.setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    useKey.setToggleState (true, juce::dontSendNotification);
+    useKey.onClick = [this] { if (offered) processor.useKey (*offered); showOffer(); };
+    declineKey.setTitle ("Keep the present key");
+    declineKey.setTooltip ("Keeps your key. This one is not offered again.");
+    declineKey.onClick = [this] { if (offered) processor.declineKey (*offered); showOffer(); };
+    addChildComponent (useKey);
+    addChildComponent (declineKey);
 }
 
 SimpleView::~SimpleView() = default;
@@ -256,8 +371,55 @@ void SimpleView::stepStyle (int direction)
     loadStyle (index < 0 ? (direction > 0 ? 0 : count - 1) : (index / presets::kRoles + direction + count) % count, role);
 }
 
+void SimpleView::refreshMix()
+{
+    const auto& all = processor.mixAll();
+    using State = MixAll::State;
+    const auto now = all.now();
+    mixButton->busy = all.isBusy();
+    mixButton->setButtonText (now == State::hearing ? "Done, mix it" : now == State::waiting ? "Cancel" : now == State::working ? "Working..." : now == State::done ? "Mix it again" : "MIX IT ALL");
+    mixButton->line = now == State::hearing ? juce::String (juce::roundToInt (all.seconds())) + " s heard" : now == State::waiting ? "Now play the song" : now == State::working ? "A moment" : "Press, then play the song";
+    undoMix.setVisible (all.canUndo());
+    juce::String state = mixButton->line + all.text() + juce::String ((int) now);
+    for (const auto m : all.marks()) state << (int) m;
+    if (state == shownMix) return;
+    shownMix = state;
+    mixButton->repaint();
+    repaint (display);
+}
+
+void SimpleView::filterStyles()
+{
+    for (int i = 0; i < genres.size(); ++i) genres[i]->setToggleState (i == genre, juce::dontSendNotification);
+    const auto wanted = juce::StringArray::fromTokens (search.getText().toLowerCase(), " ", {});
+    for (auto& s : styles)
+    {
+        bool fits = (genre == 0 || s->genre == presets::genreNames[genre - 1]) && (! starred.getToggleState() || s->star.getToggleState());
+        for (const auto& w : wanted) fits = fits && s->words.contains (w);
+        s->setVisible (fits);
+    }
+    browser.setViewPosition (0, 0);
+    layOutStyles();
+    repaint();
+}
+
+void SimpleView::layOutStyles()
+{
+    const int width = browser.getWidth() - 12;
+    int shown = 0;
+    for (auto& s : styles)
+    {
+        if (! s->isVisible()) continue;
+        const int column = shown % kColumns, left = column * (width + kTileGap) / kColumns, right = (column + 1) * (width + kTileGap) / kColumns - kTileGap;
+        s->setBounds (left, shown / kColumns * (kTileHeight + kTileGap), right - left, kTileHeight);
+        ++shown;
+    }
+    shelf.setSize (std::max (1, width), std::max (1, (shown + kColumns - 1) / kColumns * (kTileHeight + kTileGap)));
+}
+
 void SimpleView::refresh()
 {
+    refreshMix();
     const auto routing = processor.routing();
     const auto sameLanes = [&]
     {
@@ -271,6 +433,9 @@ void SimpleView::refresh()
         || ! sameLanes()) rebuildModules();
     for (auto& l : lanes) l->refresh();
     for (auto& c : controls) c->refresh();
+    showOffer();
+    if (const auto note = processor.beatKey().text(); note != beatNote) { beatNote = note; beatNoteLeft = 100; repaint (rack); }
+    else if (beatNoteLeft > 0 && ! processor.beatKey().isBusy() && --beatNoteLeft == 0) repaint (rack);
 
     const auto id = processor.presetId(), name = processor.presetName();
     const bool edited = processor.isPresetEdited();
@@ -281,8 +446,23 @@ void SimpleView::refresh()
     const int index = currentIndex();
     if (index >= 0) role = index % presets::kRoles;
     for (int i = 0; i < (int) styles.size(); ++i) styles[(std::size_t) i]->setToggleState (index >= 0 && i == index / presets::kRoles, juce::dontSendNotification);
+    if (index >= 0) // The arrows can leave what is shown.
+        if (const auto& tile = *styles[(std::size_t) (index / presets::kRoles)]; tile.isVisible() && ! browser.getViewArea().contains (tile.getBounds()))
+            browser.setViewPosition (0, std::max (0, tile.getY() - (kTileHeight + kTileGap)));
     for (int r = 0; r < roleButtons.size(); ++r) roleButtons[r]->setToggleState (index >= 0 && r == role, juce::dontSendNotification);
     repaint();
+}
+
+/// Only where the key does something: while the chain is tuned.
+void SimpleView::showOffer()
+{
+    const auto now = keyMenu->isVisible() ? processor.offeredKey() : std::nullopt;
+    if (now == offered && useKey.isVisible() == now.has_value()) return;
+    offered = now;
+    beatFile.setVisible (keyMenu->isVisible() && ! offered);
+    useKey.setVisible (offered.has_value());
+    declineKey.setVisible (offered.has_value());
+    repaint (rack);
 }
 
 void SimpleView::rebuildModules()
@@ -301,6 +481,7 @@ void SimpleView::rebuildModules()
     const bool tuned = std::find (order.begin(), order.end(), processor.modules().find ("tune.1")) != order.end();
     keyMenu->setVisible (tuned);
     scaleMenu->setVisible (tuned);
+    beatFile.setVisible (tuned && ! offered);
     resized();
     repaint();
 }
@@ -309,9 +490,12 @@ void SimpleView::resized()
 {
     auto area = getLocalBounds();
     display = area.removeFromTop (kDisplayHeight);
-    auto inside = display.reduced (10, 26);
-    previous.setBounds (inside.removeFromLeft (46));
-    next.setBounds (inside.removeFromRight (46));
+    auto inside = display.reduced (12, 14);
+    mixButton->setBounds (inside.removeFromRight (kMixWidth));
+    inside.removeFromRight (12);
+    const auto arrows = [&] (juce::Rectangle<int> r) { return r.withSizeKeepingCentre (38, 56); };
+    previous.setBounds (arrows (inside.removeFromLeft (38)));
+    next.setBounds (arrows (inside.removeFromRight (38)));
 
     area.removeFromTop (kGap);
     auto row = area.removeFromTop (kButtonRow);
@@ -319,16 +503,19 @@ void SimpleView::resized()
     for (int i = 0; i < roleButtons.size(); ++i) roleButtons[i]->setBounds (middle.removeFromLeft (110));
     ownButton.setBounds (row.removeFromLeft (120));
     saveButton.setBounds (row.removeFromRight (120));
+    undoMix.setBounds (row.removeFromRight (110).withTrimmedRight (10));
 
-    area.removeFromTop (kGap + 2);
-    for (int first = 0; first < (int) styles.size(); first += kColumns)
-    {
-        auto line = area.removeFromTop (kTileHeight);
-        for (int c = 0; c < kColumns && first + c < (int) styles.size(); ++c)
-            styles[(std::size_t) (first + c)]->setBounds (line.removeFromLeft ((line.getWidth() - kGap * (kColumns - 1 - c)) / (kColumns - c)).withTrimmedRight (0)),
-            line.removeFromLeft (kGap);
-        area.removeFromTop (kGap);
-    }
+    area.removeFromTop (kGap);
+    row = area.removeFromTop (kButtonRow);
+    search.setBounds (row.removeFromLeft (190));
+    row.removeFromLeft (8);
+    starred.setBounds (row.removeFromLeft (34));
+    row.removeFromLeft (6);
+    for (int i = 0; i < genres.size(); ++i) genres[i]->setBounds (row.removeFromLeft (row.getWidth() / (genres.size() - i)).withTrimmedRight (i + 1 < genres.size() ? 5 : 0));
+
+    area.removeFromTop (kGap);
+    browser.setBounds (area.removeFromTop (kRowsShown * (kTileHeight + kTileGap)));
+    layOutStyles();
 
     area.removeFromTop (2);
     rack = area;
@@ -339,6 +526,11 @@ void SimpleView::resized()
     scaleMenu->setBounds (header.removeFromRight (158));
     header.removeFromRight (6);
     keyMenu->setBounds (header.removeFromRight (68));
+    beatFile.setBounds (header.withTrimmedRight (8).removeFromRight (92));
+    header.removeFromLeft (262);
+    useKey.setBounds (header.removeFromLeft (56));
+    header.removeFromLeft (6);
+    declineKey.setBounds (header.removeFromLeft (50));
     plate.removeFromTop (8);
     if (! lanes.empty())
     {
@@ -356,31 +548,64 @@ void SimpleView::resized()
 void SimpleView::paint (juce::Graphics& g)
 {
     const auto glass = display.toFloat();
-    g.setGradientFill ({ juce::Colour (0xff201b16), glass.getCentreX(), glass.getCentreY(), juce::Colour (0xff0b0a0c), glass.getX(), glass.getY(), true });
-    g.fillRoundedRectangle (glass, 9.0f);
-    drawGlassEdge (g, glass, 9.0f);
-
     const int index = currentIndex();
-    auto text = display.reduced (66, 0);
-    g.setColour (colour::gold);
-    g.setFont (font (42.0f, true));
-    const auto title = shownName.isEmpty() ? juce::String ("Your own chain") : shownName;
-    g.drawFittedText (title, text.removeFromTop (66).withTrimmedTop (16), juce::Justification::centred, 1, 0.7f);
-    g.setColour (colour::text);
-    g.setFont (font (16.5f));
-    const auto description = index >= 0 ? presets::factoryChains()[(std::size_t) index].description : juce::String (shownName.isEmpty() ? "Pick a style below to start from a finished sound." : "Your own preset.");
-    g.drawFittedText (description, text.removeFromTop (24), juce::Justification::centred, 1, 0.8f);
-    g.setColour (shownEdited ? colour::warning : colour::textDim);
-    g.setFont (font (14.0f));
-    const auto note = shownEdited ? juce::String ("Changed by you. Pick the style again to go back.")
-                    : index >= presets::kRoles ? juce::String ("In the direction of ") + presets::factoryChains()[(std::size_t) index].direction : juce::String();
-    g.drawFittedText (note, text.removeFromTop (20), juce::Justification::centred, 1, 0.8f);
+    const auto* const preset = index >= 0 ? &presets::factoryChains()[(std::size_t) index] : nullptr;
+    const auto accent = preset != nullptr ? StyleTile::colourOf (preset->genre) : colour::gold;
+    g.setGradientFill ({ colour::panel.interpolatedWith (accent, 0.20f), glass.getX(), glass.getY(), colour::panel, glass.getX() + 0.6f * glass.getWidth(), glass.getBottom(), false });
+    g.fillRoundedRectangle (glass, 14.0f);
+    drawGlassEdge (g, glass, 14.0f);
 
-    drawFaceplate (g, rack.toFloat().reduced (2.0f), 9.0f, colour::gold, true);
+    auto text = juce::Rectangle<int>::leftTopRightBottom (previous.getRight() + 14, display.getY() + 12, next.getX() - 14, display.getBottom() - 10);
+    g.setColour (colour::text);
+    g.setFont (font (34.0f, true));
+    g.drawFittedText (shownName.isEmpty() ? juce::String ("Your own chain") : shownName, text.removeFromTop (40), juce::Justification::centredLeft, 1, 0.7f);
+    g.setColour (shownEdited ? colour::warning : accent);
+    g.setFont (font (15.0f, true));
+    const auto note = shownEdited ? juce::String ("Changed by you. Pick the style again to go back.")
+                    : index >= presets::kRoles ? juce::String ("In the direction of ") + preset->direction : juce::String();
+    g.drawFittedText (note, text.removeFromTop (19), juce::Justification::centredLeft, 1, 0.8f);
+
+    const auto& all = processor.mixAll();
+    g.setColour (all.now() == MixAll::State::failed ? colour::warning : colour::textDim);
+    g.setFont (font (14.5f));
+    const auto description = all.text().isNotEmpty() ? all.text() : preset != nullptr ? preset->description : juce::String (shownName.isEmpty() ? "Pick a style below to start from a finished sound." : "Your own preset.");
+    g.drawFittedText (description, text.removeFromTop (21), juce::Justification::centredLeft, 1, 0.75f);
+
+    const auto field = search.getBounds().toFloat().reduced (0.5f);
+    g.setColour (colour::panel);
+    g.fillRoundedRectangle (field, 8.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.12f));
+    g.drawRoundedRectangle (field, 8.0f, 1.0f);
+
+    // What the big button does, in its order.
+    text.removeFromTop (3);
+    auto steps = text.removeFromTop (20);
+    g.setFont (font (12.5f, true));
+    for (int i = 0; i < MixAll::numSteps; ++i)
+    {
+        const auto chip = steps.removeFromLeft (steps.getWidth() / (MixAll::numSteps - i)).withTrimmedRight (5).toFloat();
+        const auto mark = all.marks()[(std::size_t) i];
+        const bool isSet = mark == MixAll::Mark::set;
+        g.setColour (isSet ? juce::Colour (0xff4fd6a0).withAlpha (0.20f) : juce::Colours::white.withAlpha (0.05f));
+        g.fillRoundedRectangle (chip, 10.0f);
+        g.setColour (isSet ? juce::Colour (0xff4fd6a0) : colour::textDim.withAlpha (mark == MixAll::Mark::skipped ? 0.45f : 0.9f));
+        g.drawFittedText (juce::String (i + 1) + " " + MixAll::stepNames[i], chip.toNearestInt(), juce::Justification::centred, 1, 0.7f);
+    }
+
+    if (std::none_of (styles.begin(), styles.end(), [] (const auto& t) { return t->isVisible(); }))
+    {
+        g.setColour (colour::textDim);
+        g.setFont (font (16.0f));
+        g.drawText (starred.getToggleState() ? "No favourites here yet. Press the star on a style to keep it." : "Nothing found. Try another name, or All.", browser.getBounds(), juce::Justification::centred);
+    }
+
+    drawFaceplate (g, rack.toFloat().reduced (2.0f), 9.0f, colour::gold);
     auto header = rack.reduced (26, 12).removeFromTop (28);
     g.setColour (colour::textDim);
     g.setFont (font (15.0f));
-    g.drawText (controls.empty() ? "The chain is empty. Pick a style above." : keyMenu->isVisible() ? "More or less of each part." : "More or less of each part. 100 % is the preset.", header, juce::Justification::centredLeft);
+    if (offered) { g.setColour (colour::gold); g.drawText ((processor.beatKey().key() ? "Key from beat: " : "Key from master: ") + juce::String (offered->text()) + ". Use it?", header.withWidth (258), juce::Justification::centredLeft); }
+    else if (beatNoteLeft > 0) { g.setColour (colour::gold); g.drawFittedText (beatNote, header.withRight (keyMenu->isVisible() ? beatFile.getX() - 10 : addPlugin.getX() - 10), juce::Justification::centredLeft, 1, 0.7f); }
+    else g.drawText (controls.empty() ? "The chain is empty. Pick a style above." : keyMenu->isVisible() ? "More or less of each part." : "More or less of each part. 100 % is the preset.", header, juce::Justification::centredLeft);
     if (! lanes.empty())
     {
         const auto beside = rack.reduced (26, 12).removeFromBottom (30);
@@ -389,10 +614,10 @@ void SimpleView::paint (juce::Graphics& g)
         g.setColour (colour::textDim);
         g.drawText ("Beside the voice", beside, juce::Justification::centredLeft);
     }
-    if (keyMenu->isVisible())
+    if (keyMenu->isVisible() && ! offered && beatNoteLeft == 0)
     {
         g.setColour (colour::text);
-        g.drawText ("Key of the song", header.withRight (keyMenu->getX() - 10), juce::Justification::centredRight);
+        g.drawText ("Key of the song", header.withRight (beatFile.getX() - 10), juce::Justification::centredRight);
     }
 }
 

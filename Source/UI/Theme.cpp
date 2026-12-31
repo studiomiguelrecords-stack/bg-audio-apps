@@ -42,67 +42,39 @@ juce::Font font (float height, bool strong)
     return juce::FontOptions (family, height, strong ? juce::Font::bold : juce::Font::plain);
 }
 
-namespace
+void drawFaceplate (juce::Graphics& g, juce::Rectangle<float> area, float corner, juce::Colour tint)
 {
-    void drawScrew (juce::Graphics& g, juce::Point<float> centre)
-    {
-        const auto head = juce::Rectangle<float> (11.0f, 11.0f).withCentre (centre);
-        g.setColour (juce::Colours::black.withAlpha (0.45f));
-        g.fillEllipse (head.translated (0.0f, 1.2f).expanded (0.8f));
-        g.setGradientFill ({ juce::Colour (0xff8d8890), head.getX(), head.getY(), juce::Colour (0xff3a373e), head.getRight(), head.getBottom(), false });
-        g.fillEllipse (head);
-        g.setColour (juce::Colour (0xff1a181d));
-        g.drawLine (centre.x - 3.2f, centre.y - 2.0f, centre.x + 3.2f, centre.y + 2.0f, 1.5f);
-    }
-}
-
-BrushedGrain::BrushedGrain()
-{
-    constexpr int size = 256;
-    image = juce::Image (juce::Image::ARGB, size, size, true, juce::SoftwareImageType());
-    juce::Random random (7);
-    const juce::Image::BitmapData pixels (image, juce::Image::BitmapData::writeOnly);
-    for (int y = 0; y < size; ++y)
-    {
-        const float row = random.nextFloat() - 0.5f;
-        float drift = 0.0f;
-        for (int x = 0; x < size; ++x)
-        {
-            drift += 0.06f * (random.nextFloat() - 0.5f - drift);
-            const float v = row + 1.6f * drift;
-            pixels.setPixelColour (x, y, (v > 0.0f ? juce::Colours::white : juce::Colours::black).withAlpha (std::min (0.12f, 0.12f * std::abs (v))));
-        }
-    }
-}
-
-void drawFaceplate (juce::Graphics& g, juce::Rectangle<float> area, float corner, juce::Colour tint, bool screws)
-{
-    const auto base = colour::panel.interpolatedWith (tint, 0.05f);
-    g.setColour (juce::Colours::black.withAlpha (0.4f));
-    g.fillRoundedRectangle (area.translated (0.0f, 2.0f).expanded (1.0f), corner);
-    g.setGradientFill ({ base.brighter (0.13f), area.getX(), area.getY(), base.darker (0.22f), area.getX(), area.getBottom(), false });
+    const auto base = colour::panel.interpolatedWith (tint, 0.035f);
+    g.setGradientFill ({ base.brighter (0.05f), area.getX(), area.getY(), base.darker (0.12f), area.getX(), area.getBottom(), false });
     g.fillRoundedRectangle (area, corner);
-    {
-        const juce::Graphics::ScopedSaveState state (g);
-        juce::Path shape;
-        shape.addRoundedRectangle (area, corner);
-        g.reduceClipRegion (shape);
-        g.setTiledImageFill (juce::SharedResourcePointer<BrushedGrain>()->image, 0, 0, 0.55f);
-        g.fillRect (area);
-    }
-    g.setGradientFill ({ juce::Colours::white.withAlpha (0.20f), area.getX(), area.getY(), juce::Colours::white.withAlpha (0.03f), area.getX(), area.getY() + 40.0f, false });
-    g.drawRoundedRectangle (area.reduced (0.6f), corner, 1.2f);
-    if (screws)
-        for (const auto& c : { area.reduced (13.0f).getTopLeft(), area.reduced (13.0f).getTopRight(), area.reduced (13.0f).getBottomLeft(), area.reduced (13.0f).getBottomRight() })
-            drawScrew (g, c);
+    g.setGradientFill ({ juce::Colours::white.withAlpha (0.13f), area.getX(), area.getY(), juce::Colours::white.withAlpha (0.04f), area.getX(), area.getBottom(), false });
+    g.drawRoundedRectangle (area.reduced (0.5f), corner, 1.0f);
 }
 
 void drawGlassEdge (juce::Graphics& g, juce::Rectangle<float> area, float corner)
 {
-    g.setGradientFill ({ juce::Colours::black.withAlpha (0.55f), area.getX(), area.getY(), juce::Colours::transparentBlack, area.getX(), area.getY() + 9.0f, false });
-    g.fillRoundedRectangle (area, corner);
-    g.setGradientFill ({ juce::Colours::black, area.getX(), area.getY(), juce::Colours::white.withAlpha (0.16f), area.getX(), area.getBottom(), false });
-    g.drawRoundedRectangle (area.reduced (0.5f), corner, 1.4f);
+    g.setColour (juce::Colours::white.withAlpha (0.09f));
+    g.drawRoundedRectangle (area.reduced (0.5f), corner, 1.0f);
+}
+
+void drawName (juce::Graphics& g, const juce::String& name, const juce::String& connected, int height)
+{
+    g.setColour (colour::text);
+    g.setFont (font (22.0f, true).withExtraKerningFactor (0.04f));
+    g.drawText (name, 58, connected.isEmpty() ? 0 : -8, 260, height, juce::Justification::centredLeft);
+    if (connected.isEmpty()) return;
+    g.setColour (juce::Colour (0xffa9dc6c));
+    g.fillEllipse (59.0f, 38.0f, 6.0f, 6.0f);
+    g.setFont (font (13.0f));
+    g.drawText (connected, 70, 33, 224, 16, juce::Justification::centredLeft);
+}
+
+void drawStar (juce::Graphics& g, juce::Rectangle<float> area, float radius, juce::Colour c, bool filled)
+{
+    juce::Path star;
+    star.addStar (area.getCentre(), 5, 0.45f * radius, radius);
+    g.setColour (c);
+    if (filled) g.fillPath (star); else g.strokePath (star, juce::PathStrokeType (1.2f));
 }
 
 void drawMark (juce::Graphics& g, juce::Rectangle<float> area, juce::Colour c)
@@ -224,7 +196,7 @@ void Look::drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, floa
         return;
     }
 
-    juce::ColourGradient dome (juce::Colour (hot ? 0xff5c5665 : 0xff4c4754), centre.x - body * 0.35f, centre.y - body * 0.7f, juce::Colour (0xff19171c), centre.x + body * 0.4f, centre.y + body, false);
+    juce::ColourGradient dome (juce::Colour (hot ? 0xff4b5468 : 0xff3a4152), centre.x - body * 0.35f, centre.y - body * 0.7f, juce::Colour (0xff161920), centre.x + body * 0.4f, centre.y + body, false);
     g.setGradientFill (dome);
     g.fillEllipse (cap);
     g.setGradientFill ({ juce::Colours::white.withAlpha (0.28f), centre.x, cap.getY(), juce::Colours::transparentWhite, centre.x, centre.y, false });
@@ -241,7 +213,7 @@ void Look::drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, floa
     if (! slider.isBar()) { LookAndFeel_V4::drawLinearSlider (g, x, y, w, h, position, minimum, maximum, style, slider); return; }
     const auto area = juce::Rectangle<int> (x, y, w, h).toFloat().reduced (0.5f);
     juce::Path slot;
-    slot.addRoundedRectangle (area, 4.0f);
+    slot.addRoundedRectangle (area, 6.0f);
     g.setColour (slider.findColour (juce::Slider::backgroundColourId));
     g.fillPath (slot);
     {
@@ -276,16 +248,16 @@ void Look::drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce:
 {
     // Neighbours in a group share an outline, so only the outer corners are round.
     const auto area = b.getLocalBounds().toFloat().reduced (0.5f);
-    constexpr float corner = 5.0f;
+    constexpr float corner = 8.0f;
     juce::Path shape;
     shape.addRoundedRectangle (area.getX(), area.getY(), area.getWidth(), area.getHeight(), corner, corner,
                                ! b.isConnectedOnLeft(), ! b.isConnectedOnRight(), ! b.isConnectedOnLeft(), ! b.isConnectedOnRight());
 
     const bool on = b.getToggleState();
     const auto fill = on ? b.findColour (juce::TextButton::buttonOnColourId) : over ? colour::line : colour::raised;
-    g.setGradientFill ({ fill.brighter (on ? 0.12f : 0.10f), 0.0f, area.getY(), fill.darker (on ? 0.12f : 0.25f), 0.0f, area.getBottom(), false });
+    g.setColour (fill);
     g.fillPath (shape);
-    g.setColour (on ? juce::Colours::white.withAlpha (0.25f) : juce::Colours::black.withAlpha (0.6f));
+    g.setColour (juce::Colours::white.withAlpha (on ? 0.0f : 0.07f));
     g.strokePath (shape, juce::PathStrokeType (1.0f));
 }
 
@@ -304,7 +276,22 @@ void Look::drawButtonText (juce::Graphics& g, juce::TextButton& b, bool over, bo
         g.strokePath (arrow, juce::PathStrokeType (std::max (1.8f, r * 0.33f), juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
         return;
     }
+    if (const auto text = b.getButtonText(); text == "undo" || text == "redo")
+    {
+        // A turn to the left, or its mirror image.
+        g.setColour (! b.isEnabled() ? colour::textDim.withAlpha (0.35f) : over ? colour::gold : colour::text);
+        const auto c = b.getLocalBounds().toFloat().getCentre();
+        juce::Path turn, tip;
+        turn.addCentredArc (0.0f, 1.0f, 6.5f, 6.0f, 0.0f, -1.25f, 2.35f, true);
+        tip.addTriangle (-10.5f, -0.5f, -2.5f, -1.0f, -7.0f, -7.0f);
+        const auto place = juce::AffineTransform::scale (text == "undo" ? 1.0f : -1.0f, 1.0f).translated (c.x + (text == "undo" ? 1.0f : -1.0f), c.y);
+        g.strokePath (turn, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded), place);
+        g.fillPath (tip, place);
+        return;
+    }
+    if (b.getButtonText() == "star") { drawStar (g, b.getLocalBounds().toFloat(), 8.0f, on ? colour::background : colour::gold, true); return; }
     g.setFont (font (14.5f, on));
+    if (! b.isEnabled()) g.setColour (colour::textDim.withAlpha (0.4f));
     g.drawText (b.getButtonText(), b.getLocalBounds(), juce::Justification::centred);
 }
 
@@ -312,10 +299,10 @@ void Look::drawComboBox (juce::Graphics& g, int w, int h, bool, int, int, int, i
 {
     const auto area = juce::Rectangle<int> (w, h).toFloat().reduced (0.5f);
     const auto fill = box.isMouseOver (true) ? colour::line : colour::raised;
-    g.setGradientFill ({ fill.brighter (0.10f), 0.0f, 0.0f, fill.darker (0.25f), 0.0f, area.getBottom(), false });
-    g.fillRoundedRectangle (area, 5.0f);
-    g.setColour (juce::Colours::black.withAlpha (0.6f));
-    g.drawRoundedRectangle (area, 5.0f, 1.0f);
+    g.setColour (fill);
+    g.fillRoundedRectangle (area, 8.0f);
+    g.setColour (juce::Colours::white.withAlpha (0.07f));
+    g.drawRoundedRectangle (area, 8.0f, 1.0f);
 
     juce::Path arrow;
     const float cx = (float) w - 14.0f, cy = 0.5f * (float) h;

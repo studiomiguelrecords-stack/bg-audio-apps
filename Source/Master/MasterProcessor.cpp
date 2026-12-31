@@ -1,7 +1,9 @@
 #include "MasterProcessor.h"
 
+#include "KeyFinder.h"
 #include "MasterEditor.h"
 #include "Match.h"
+#include "SongFile.h"
 
 #include <charconv>
 
@@ -60,10 +62,12 @@ MasterProcessor::MasterProcessor()
     applyValues (withStyle (processing.values(), styles().front(), 1.0f));
     processing.prepare (44100.0);
     setLatencySamples (processing.latencySamples());
+    linkTimer.startTimerHz (10);
 }
 
 MasterProcessor::~MasterProcessor()
 {
+    linkTimer.stopTimer();
     stopTimer();
     stopWork();
     for (auto& list : stageParameters) for (auto* p : list) p->removeListener (this);
@@ -168,35 +172,6 @@ void MasterProcessor::stopWork()
 
 void MasterProcessor::runInBackground (std::function<void()> job) { worker.addJob (std::move (job)); }
 
-namespace
-{
-    /// Null with a reason when the file cannot be used.
-    std::shared_ptr<const Song> readSong (const juce::File& file, const std::atomic<bool>& cancel, juce::String& problem)
-    {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        const std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr) { problem = "This file cannot be read. Use WAV, AIFF, FLAC, MP3 or OGG."; return nullptr; }
-        if (reader->sampleRate < 32000.0 || reader->sampleRate > 192000.0) { problem = "The sample rate has to be between 32 and 192 kHz."; return nullptr; }
-        if (reader->lengthInSamples < (juce::int64) reader->sampleRate) { problem = "This file is shorter than one second."; return nullptr; }
-        if ((double) reader->lengthInSamples > kLongestSeconds * reader->sampleRate) { problem = "This file is longer than 20 minutes."; return nullptr; }
-
-        auto song = std::make_shared<Song>();
-        song->rate = reader->sampleRate;
-        for (auto& c : song->channels) c.resize ((std::size_t) reader->lengthInSamples);
-        constexpr int kChunk = 65536;
-        for (juce::int64 at = 0; at < reader->lengthInSamples; at += kChunk)
-        {
-            if (cancel) return nullptr;
-            float* const targets[] = { song->channels[0].data() + at, song->channels[1].data() + at };
-            juce::AudioBuffer<float> part (targets, 2, (int) std::min<juce::int64> (kChunk, reader->lengthInSamples - at));
-            if (! reader->read (&part, 0, part.getNumSamples(), at, true, true)) { problem = "This file is damaged."; return nullptr; }
-        }
-        for (auto& c : song->channels) for (auto& x : c) if (! std::isfinite (x)) x = 0.0f;
-        return song;
-    }
-}
-
 void MasterProcessor::openSong (const juce::File& file)
 {
     remembering = false;
@@ -231,6 +206,17 @@ void MasterProcessor::takeSong (std::shared_ptr<const Song> newSong, const juce:
     name = songName;
     fromFile = isFile;
     savedFile = juce::File();
+    keySearched = false;
+    syncWithVocals();
+    {
+        const std::scoped_lock guard (notesLock);
+        foundKey.reset();
+        heardFromDaw = ! isFile;
+        vocalChanged = false;
+        if (whileListening) knownVocals = *whileListening;
+        whileListening.reset();
+        vocalsComplete = true;
+    }
     setLevel();
 }
 
@@ -272,6 +258,7 @@ void MasterProcessor::startListening()
     }
     processing.inputLoudness.requestReset();
     processing.outputLoudness.requestReset();
+    whileListening.reset();
     currentPhase = Phase::waiting;
     remembering = true;
     startTimerHz (20);
@@ -360,6 +347,54 @@ void MasterProcessor::setLevel()
             p.updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
         });
     });
+    if (! keySearched) // After the level, which is what the user waits for.
+        runInBackground ([this, song = current, job = work, weak = juce::WeakReference<MasterProcessor> (this)]
+        {
+            const auto key = findKey (*song, mastering.cancel);
+            juce::MessageManager::callAsync ([weak, job, key]
+            {
+                if (weak == nullptr || job != weak->work) return;
+                weak->keySearched = true;
+                { const std::scoped_lock guard (weak->notesLock); weak->foundKey = key; }
+                weak->syncWithVocals();
+                weak->updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+            });
+        });
+}
+
+// ------------------------------------------------ BG Vocal Lab in the same song
+
+std::optional<SongKey> MasterProcessor::songKey() const { const std::scoped_lock guard (notesLock); return foundKey; }
+bool MasterProcessor::vocalHasChanged() const            { const std::scoped_lock guard (notesLock); return vocalChanged; }
+
+MasterProcessor::Vocals MasterProcessor::vocals() const
+{
+    Vocals v;
+    for (const auto& voice : link.voices()) { ++v.count; v.gainDb += voice.gainDb; }
+    if (v.count > 0) v.gainDb /= (float) v.count;
+    return v;
+}
+
+void MasterProcessor::syncWithVocals()
+{
+    link.setSong (hostSong.song());
+    Changes seen;
+    for (const auto& v : link.voices()) seen[v.id] = v.changes;
+    bool tellHost = false;
+    {
+        const std::scoped_lock guard (notesLock);
+        link.publishKey (foundKey);
+        if (currentPhase == Phase::listening && ! whileListening) whileListening = seen; // The song has just begun.
+        bool changed = vocalsComplete && seen.size() != knownVocals.size();
+        for (const auto& [id, changes] : seen)
+        {
+            const auto known = knownVocals.find (id);
+            changed = changed || (known == knownVocals.end() ? vocalsComplete : known->second != changes);
+        }
+        knownVocals = std::move (seen);
+        if (changed && heardFromDaw && ! vocalChanged) vocalChanged = tellHost = true;
+    }
+    if (tellHost) updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
 }
 
 void MasterProcessor::saveMaster (const juce::File& file)
@@ -651,6 +686,9 @@ void MasterProcessor::getStateInformation (juce::MemoryBlock& data)
         root.setAttribute ("style", style);
         root.setAttribute ("strength", exactText (styleStrength));
         if (matched.isNotEmpty()) root.setAttribute ("matched", matched);
+        if (foundKey) root.setAttribute ("key", foundKey->index());
+        if (heardFromDaw) root.setAttribute ("heard", true);
+        if (vocalChanged) root.setAttribute ("vocalchanged", true);
         juce::StringArray order;
         for (const int s : processing.order()) order.add (Chain::id (s));
         root.setAttribute ("order", order.joinIntoString (" "));
@@ -706,6 +744,10 @@ void MasterProcessor::setStateInformation (const void* data, int size)
         style = xml->getStringAttribute ("style");
         if (findStyle (style) == nullptr) style = styles().front().id;
         matched = xml->getStringAttribute ("matched");
+        foundKey = SongKey::fromIndex (xml->getIntAttribute ("key", -1));
+        heardFromDaw = xml->getBoolAttribute ("heard");
+        vocalChanged = xml->getBoolAttribute ("vocalchanged");
+        vocalsComplete = false;
         styleStrength = juce::jlimit (0.0f, 1.5f, exactValue (xml->getStringAttribute ("strength")).value_or (1.0f));
         measured.reset();
         measuredValues.clear();

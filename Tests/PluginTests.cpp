@@ -5,7 +5,7 @@
 #include "Modules/Reverb.h"
 #include "UI/Editor.h"
 
-#include "Signals.h"
+#include "TrackSignals.h"
 #include "TestFramework.h"
 
 #include <fstream>
@@ -26,6 +26,7 @@ using test::info;
 namespace
 {
     using Audio = juce::AudioBuffer<float>;
+    using Stereo = std::array<Buffer, 2>;
 
     /// What a plugin host does before playback.
     void prepare (PluginProcessor& p, double rate, int blockSize)
@@ -38,6 +39,7 @@ namespace
     {
         juce::AudioProcessor::BusesLayout layout;
         layout.inputBuses.add (juce::AudioChannelSet::canonicalChannelSet (inputs));
+        while (layout.inputBuses.size() < p.getBusCount (true)) layout.inputBuses.add (juce::AudioChannelSet::disabled());
         layout.outputBuses.add (juce::AudioChannelSet::canonicalChannelSet (outputs));
         if (! p.setBusesLayout (layout)) check (false, "layout %d in, %d out refused", inputs, outputs);
     }
@@ -58,6 +60,25 @@ namespace
             p.processBlock (block, midi);
         }
         return whole;
+    }
+
+    /// Every buffer goes to an input of its own. Returns the output.
+    Stereo renderTracks (PluginProcessor& p, const std::vector<Buffer>& tracks, int blockSize = 512)
+    {
+        const int length = (int) tracks.front().size(), channels = std::max (p.getTotalNumInputChannels(), 2);
+        Stereo out { Buffer (tracks.front().size()), Buffer (tracks.front().size()) };
+        juce::MidiBuffer midi;
+        for (int at = 0; at < length; at += blockSize)
+        {
+            const int n = std::min (blockSize, length - at);
+            Audio block (channels, n);
+            block.clear();
+            for (std::size_t t = 0; t < tracks.size(); ++t)
+                for (int ch = 0; ch < p.getChannelCountOfBus (true, (int) t); ++ch) block.copyFrom (p.getChannelIndexInProcessBlockBuffer (true, (int) t, ch), 0, tracks[t].data() + at, n);
+            p.processBlock (block, midi);
+            for (int ch = 0; ch < 2; ++ch) std::copy_n (block.getReadPointer (std::min (ch, p.getTotalNumOutputChannels() - 1)), n, out[(std::size_t) ch].begin() + at);
+        }
+        return out;
     }
 
     bool identical (const Audio& a, const Audio& b)
@@ -320,6 +341,7 @@ TEST_GROUP ("host")
     PluginProcessor p;
     juce::AudioProcessor::BusesLayout bad;
     bad.inputBuses.add (juce::AudioChannelSet::stereo());
+    while (bad.inputBuses.size() < kTracks) bad.inputBuses.add (juce::AudioChannelSet::disabled());
     bad.outputBuses.add (juce::AudioChannelSet::mono());
     check (! p.checkBusesLayoutSupported (bad), "stereo in, mono out is refused");
 
@@ -388,6 +410,366 @@ namespace
     }
 }
 
+TEST_GROUP ("tracks")
+{
+    using T = TrackStrip;
+    using Set = juce::AudioChannelSet;
+    const double rate = 48000.0;
+    const Buffer voice = sig::phrase (rate, 2.0), other = sig::vowel (220.0, 0.2, 2.0, rate);
+    {
+        PluginProcessor p;
+        check (p.getBusCount (true) == kTracks && p.getTotalNumInputChannels() == 16 && p.getTotalNumOutputChannels() == 2, "%d stereo inputs, one stereo output", p.getBusCount (true));
+        int right = 0, wrong = 0;
+        const auto offer = [&] (Set main, Set extra, Set out, bool expected)
+        {
+            juce::AudioProcessor::BusesLayout l;
+            l.inputBuses.add (main);
+            for (int t = 1; t < kTracks; ++t) l.inputBuses.add (t % 2 ? extra : Set::stereo());
+            l.outputBuses.add (out);
+            (p.checkBusesLayoutSupported (l) == expected ? right : wrong)++;
+        };
+        for (const auto& extra : { Set::mono(), Set::stereo(), Set::disabled() }) { offer (Set::stereo(), extra, Set::stereo(), true); offer (Set::mono(), extra, Set::stereo(), true); offer (Set::mono(), extra, Set::mono(), true); }
+        offer (Set::stereo(), Set::create5point1(), Set::stereo(), false);
+        offer (Set::disabled(), Set::stereo(), Set::stereo(), false);
+        check (wrong == 0, "mono, stereo and switched off extra inputs work, surround does not (%d layouts)", right);
+    }
+    {
+        // Whoever does not use the new inputs hears no difference.
+        PluginProcessor with, without;
+        layOut (without, 2, 2);
+        prepare (with, rate, 512); prepare (without, rate, 512);
+        check (renderTracks (with, { voice }) == renderTracks (without, { voice }), "silent extra inputs: bit-identical to a plugin without them");
+    }
+    {
+        double worst = 0.0;
+        for (int t = 1; t < kTracks; ++t)
+        {
+            PluginProcessor p;
+            prepare (p, rate, 512);
+            std::vector<Buffer> in ((std::size_t) t + 1, Buffer (other.size()));
+            in.back() = other;
+            const auto before = renderTracks (p, in);
+            p.trackParameter (t, T::input).setNatural (-9.0f);
+            const auto after = renderTracks (p, in);
+            const auto level = [] (const Buffer& x) { return sig::rmsDb (x.data() + 48000, 40000); };
+            worst = std::max ({ worst, std::abs (level (after[0]) - level (before[0]) + 9.0), std::abs (level (before[0]) - level (other)) });
+            if (t == kTracks - 1) check (p.wasTrackHeard (t) && ! p.wasTrackHeard (1), "the plugin notices which inputs are used");
+        }
+        check (worst < 0.05, "tracks 2 to 8 each arrive on their own input and follow their own input volume within %.3f dB", worst);
+    }
+    {
+        PluginProcessor p;
+        prepare (p, rate, 512);
+        p.trackParameter (1, T::input).setNatural (-20.0f);
+        p.bypassParameter().setNatural (1.0f);
+        const int latency = p.getLatencySamples();
+        const auto y = renderTracks (p, { voice, other });
+        Buffer sum = voice;
+        for (std::size_t i = 0; i < sum.size(); ++i) sum[i] += other[i];
+        check (sig::maxDifference (sum, y[0], latency, 24000) == 0.0, "Bypass: the untouched sum of all tracks, %d samples late", latency);
+    }
+    {
+        PluginProcessor p;
+        juce::AudioProcessor::BusesLayout l;
+        l.inputBuses.add (Set::mono());
+        for (int t = 1; t < kTracks; ++t) l.inputBuses.add (t == 1 ? Set::disabled() : t == 2 ? Set::mono() : Set::stereo());
+        l.outputBuses.add (Set::stereo());
+        check (p.setBusesLayout (l), "mono lead, input 2 off, mono input 3");
+        prepare (p, rate, 512);
+        const Buffer quiet (other.size());
+        const auto y = renderTracks (p, { quiet, quiet, other, quiet });
+        check (std::abs (sig::rmsDb (y[0].data() + 48000, 40000) - sig::rmsDb (other.data() + 48000, 40000)) < 0.05 && y[0] == y[1], "the mono track arrives on both sides");
+        check (! p.isTrackConnected (1) && p.isTrackConnected (2), "and input 2 is known to be off");
+    }
+    {
+        PluginProcessor a, b;
+        std::mt19937 rng (12);
+        randomise (a, rng);
+        auto easy = a.easyMix();
+        easy.mode = 2; easy.mix = -1; easy.gain = 3; easy.fx = -1; easy.level = 4;
+        easy.inputs[easymix::doubles] = -4.25f;
+        easy.readings[3] = { true, -20.5f, -10.25f, 12.0f, -3.0f, -15.0f, -21.0f, 8.5f };
+        a.setEasyMix (easy);
+        a.tracksView = true;
+        juce::MemoryBlock data;
+        a.getStateInformation (data);
+        b.setStateInformation (data.getData(), (int) data.getSize());
+        int wrong = 0;
+        for (int t = 0; t < kTracks; ++t) for (int i = 0; i < T::numParams; ++i) wrong += a.trackParameter (t, i).natural() != b.trackParameter (t, i).natural();
+        for (int i = 0; i < GlobalFx::numParams; ++i) wrong += a.globalParameter (i).natural() != b.globalParameter (i).natural();
+        const auto got = b.easyMix();
+        check (wrong == 0 && b.tracksView, "a session keeps all track and global settings, and the view");
+        check (got.mode == 2 && got.mix == -1 && got.gain == 3 && got.fx == -1 && got.level == 4 && got.inputs == easy.inputs && got.readings[3].heard && got.readings[3].peak == -10.25f && ! got.readings[2].heard, "and what Easy Mix was asked for and heard");
+
+        const float input = b.trackParameter (4, T::input).natural();
+        b.loadPreset (presets::factoryChains()[6]);
+        check (b.trackParameter (4, T::input).natural() == input, "another style leaves the tracks alone");
+        const auto old = juce::parseXML (oldSession);
+        juce::MemoryBlock saved;
+        juce::AudioProcessor::copyXmlToBinary (*old, saved);
+        b.setStateInformation (saved.getData(), (int) saved.getSize());
+        int changed = 0;
+        for (int t = 0; t < kTracks; ++t) for (int i = 0; i < T::numParams; ++i) changed += b.trackParameter (t, i).natural() != b.trackParameter (t, i).spec().def;
+        for (int i = 0; i < GlobalFx::numParams; ++i) changed += b.globalParameter (i).natural() != b.globalParameter (i).spec().def;
+        check (changed == 0, "a project from before the tracks existed opens with all of them neutral");
+    }
+}
+
+namespace
+{
+    /// A song in a host that connects tracks, without the host.
+    struct FakeSong final : HostTracks
+    {
+        std::vector<Track> tracks;
+        int connections = 0;
+
+        static std::unique_ptr<FakeSong> with (std::initializer_list<const char*> names)
+        {
+            auto s = std::make_unique<FakeSong>();
+            for (const auto* n : names) s->tracks.push_back ({ "id" + juce::String (s->tracks.size()), juce::String::fromUTF8 (n), -1, true, false, false });
+            s->tracks.push_back ({ "own", "Vocal Mix", -1, false, true, false });
+            return s;
+        }
+        std::vector<Track> list() override { return tracks; }
+        bool connect (const std::vector<juce::String>& ids, const std::function<void()>& after) override
+        {
+            ++connections;
+            const auto wanted = [&] (const juce::String& id) { return std::find (ids.begin(), ids.end(), id) != ids.end(); };
+            std::array<bool, kTracks> taken {};
+            for (auto& t : tracks) if (t.input >= 0) { if (wanted (t.id)) taken[(std::size_t) t.input] = true; else t.input = -1; }
+            for (const auto& id : ids)
+                for (auto& t : tracks)
+                    if (t.id == id && t.input < 0)
+                    {
+                        const auto place = std::find (taken.begin(), taken.end(), false);
+                        if (place == taken.end()) return false;
+                        *place = true;
+                        t.input = (int) (place - taken.begin());
+                    }
+            after();
+            return true;
+        }
+    };
+}
+
+TEST_GROUP ("song-tracks")
+{
+    using T = TrackStrip;
+    {
+        const std::pair<const char*, int> names[] { { "Lead Vocal", 0 }, { "lead_vox 2", 0 }, { "LV", 0 }, { "Водещ глас", 0 }, { "Main Vox", 0 }, { "Dub L", 1 }, { "Double 2", 1 }, { "Дубъл", 1 }, { "Harmony high", 2 }, { "BGV 1", 2 }, { "Backs", 2 },
+            { "Бек вокал", 2 }, { "Ad libs", 3 }, { "Adlib_01", 3 }, { "АДЛИБИ", 3 }, { "Choir", 4 }, { "Хор", 4 }, { "Vox 3", -1 }, { "Lead Synth", -1 }, { "Kick", -1 }, { "Playback", -1 }, { "Backing Track Beat", -1 }, { "Audio 7", -1 } };
+        int wrong = 0;
+        for (const auto& [name, role] : names)
+        {
+            const auto got = HostTracks::roleFromName (juce::String::fromUTF8 (name));
+            if ((got ? (int) *got : -1) != role) { ++wrong; info ("%s is read as %d", name, got ? (int) *got : -1); }
+        }
+        check (wrong == 0, "%d track names in English and Bulgarian are understood", (int) std::size (names));
+    }
+    {
+        PluginProcessor p;
+        auto song = FakeSong::with ({ "Drums", "Dub L", "Lead Vocal", "808 Bass", "Dub R", "Adlibs", "Harmony" });
+        auto& s = *song;
+        p.setHostTracks (std::move (song));
+        check (p.offerTracks() == PluginProcessor::Offer::connected && s.tracks[2].input == 0 && s.tracks[0].input == -1 && s.tracks[3].input == -1 && s.tracks[1].input > 0 && s.tracks[6].input > 0, "an empty mix track takes in the five vocals by itself, the lead first, and leaves drums and bass alone");
+        const auto role = [&] (int song2) { return (int) p.trackParameter (s.tracks[(std::size_t) song2].input, T::role).natural(); };
+        check (p.isMain (0) && ! p.isMain (1) && role (1) == 1 && role (5) == 3 && role (6) == 2, "the names decide who is main, double, ad-lib and harmony");
+        check (p.offerTracks() == PluginProcessor::Offer::nothing && s.connections == 1, "it happens only once");
+        for (auto& t : s.tracks) t.input = -1;
+        juce::MemoryBlock data;
+        p.getStateInformation (data);
+        PluginProcessor q;
+        q.setStateInformation (data.getData(), (int) data.getSize());
+        auto again = FakeSong::with ({ "Lead Vocal" });
+        q.setHostTracks (std::move (again));
+        check (q.offerTracks() == PluginProcessor::Offer::nothing, "and not again after the project was opened, even if it was undone");
+    }
+    {
+        PluginProcessor p;
+        auto song = FakeSong::with ({ "Audio 1", "Audio 2" });
+        auto& s = *song;
+        p.setHostTracks (std::move (song));
+        check (p.offerTracks() == PluginProcessor::Offer::ask && s.connections == 0, "names that say nothing: it asks and changes nothing");
+
+        PluginProcessor q;
+        auto own = FakeSong::with ({ "Lead Vocal", "Dub" });
+        auto& o = *own;
+        o.tracks.back().audio = true;
+        q.setHostTracks (std::move (own));
+        check (q.offerTracks() == PluginProcessor::Offer::ask && o.connections == 0, "on a track with a voice of its own it asks too");
+
+        PluginProcessor r;
+        auto many = FakeSong::with ({ "Vox 1", "Vox 2", "Vox 3", "Vox 4", "Vox 5", "Vox 6", "Vox 7", "Vox 8", "Vox 9", "Lead" });
+        auto& m = *many;
+        r.setHostTracks (std::move (many));
+        const auto advice = HostTracks::suggest (m.list());
+        check (r.offerTracks() == PluginProcessor::Offer::ask && advice.ids.size() == 8 && advice.ids.front() == "id9", "more than eight vocals: it asks which ones, and never leaves out the lead");
+        PluginProcessor none;
+        check (none.offerTracks() == PluginProcessor::Offer::nothing && none.hostTracks().list().empty(), "a program that gives no list: nothing happens");
+    }
+    {
+        // The user's choice of the main voice wins over what Easy Mix hears.
+        const auto song = sig::song (8.0);
+        PluginProcessor p;
+        prepare (p, sig::kSongRate, 512);
+        p.setMain (0, false);
+        p.setMain (2, true);
+        p.startEasyListening();
+        renderTracks (p, song);
+        p.finishEasyListening();
+        p.applyEasyMix();
+        check (p.isMain (2) && ! p.isMain (0) && p.trackParameter (0, T::pan).natural() != 0.0f && p.trackParameter (2, T::pan).natural() == 0.0f, "track 3 as the main voice: in the middle and through the style, track 1 goes to the side");
+        const auto alone = [&] (int t)
+        {
+            for (int k = 0; k < 6; ++k) p.trackParameter (k, T::solo).setNatural (k == t ? 1.0f : 0.0f);
+            p.reset();
+            return sig::loudness (renderTracks (p, song)[0]);
+        };
+        const float back = alone (0) - alone (2);
+        check (back < -7.0f && back > -14.0f, "and the former lead is now %.1f dB behind it", -back);
+        juce::MemoryBlock data;
+        p.getStateInformation (data);
+        PluginProcessor q;
+        q.setStateInformation (data.getData(), (int) data.getSize());
+        check (q.isMain (2) && ! q.isMain (0) && q.captureSession().mainsChosen, "the choice is saved with the project");
+    }
+}
+
+TEST_GROUP ("chains")
+{
+    using T = TrackStrip;
+    /// Plugins on the tracks, with the compressor's meter moving.
+    struct Treated final : HostTracks
+    {
+        std::vector<Track> list() override { return {}; }
+        bool connect (const std::vector<juce::String>&, const std::function<void()>&) override { return false; }
+        std::vector<chainreader::Plugin> chain (int input) override
+        {
+            if (! there || input > 1) return {};
+            const auto make = [] (const char* name, std::vector<std::pair<std::string, std::string>> s)
+            {
+                chainreader::Plugin p;
+                p.name = name;
+                for (auto& x : s) p.controls.push_back (x.first);
+                p.text = [s] (int i) { return s[(std::size_t) i].second; };
+                return p;
+            };
+            return { make ("VST3: Auto-Tune Pro (Antares)", { { "Key", "A" } }), make ("VST3: Pro-C 2 (FabFilter)", { { "Threshold", "0.00 dB" }, { "Ratio", "4.00:1" } }), make ("VST3: Pro-DS (FabFilter)", { { "Range", "6.00 dB" } }) };
+        }
+        std::vector<float> reductions (int input) override { return there && input < 2 ? std::vector<float> { -1.0f, 6.0f, 2.0f } : std::vector<float>(); }
+        bool there = true;
+    };
+    const auto song = sig::song (8.0);
+    const auto run = [&] (PluginProcessor& p, bool there, bool use)
+    {
+        auto host = std::make_unique<Treated>();
+        host->there = there;
+        p.setHostTracks (std::move (host));
+        prepare (p, sig::kSongRate, 512);
+        for (const auto& preset : presets::factoryChains()) if (preset.name.contains ("Trap")) { p.loadPreset (preset); break; }
+        auto e = p.easyMix();
+        e.chains = use;
+        p.setEasyMix (e);
+        p.startEasyListening();
+        for (int i = 0; i < 20; ++i) p.watchReductions();
+        renderTracks (p, song);
+        p.finishEasyListening();
+        p.applyEasyMix();
+    };
+    const auto moduleOf = [] (PluginProcessor& p, ModuleType type) { for (const int slot : p.routing().main) if (p.modules()[slot].info().type == type) return slot; return -1; };
+    PluginProcessor plain, around, ignoring;
+    run (plain, false, true); run (around, true, true); run (ignoring, true, false);
+    const auto v = [] (PluginProcessor& p, int t, T::Param q) { return p.trackParameter (t, q).natural(); };
+    check (around.chainOf (0).plugins.size() == 3 && around.chainOf (0).plugins[1].measured && std::abs (around.chainOf (0).compression - 6.0f) < 0.01f, "the compressor's own meter is used: %.1f dB", around.chainOf (0).compression);
+    check (v (around, 1, T::deEss) == 0.0f && v (plain, 1, T::deEss) > 5.0f && v (around, 1, T::comp) < 0.3f * v (plain, 1, T::comp), "the treated double gets less: compression %.0f %% instead of %.0f %%", v (around, 1, T::comp), v (plain, 1, T::comp));
+    check (v (around, 2, T::comp) == v (plain, 2, T::comp), "the untreated one the same as always");
+    check (v (ignoring, 1, T::comp) == v (plain, 1, T::comp) && v (ignoring, 1, T::deEss) == v (plain, 1, T::deEss), "switched off, the chains change nothing");
+    if (const int tune = moduleOf (plain, ModuleType::tune); check (tune >= 0, "the style has a tuner"))
+        check (around.amount (tune) == 0.0f && plain.amount (tune) == 1.0f && ignoring.amount (tune) == 1.0f, "the lead already has Auto-Tune, so the style does not tune it again");
+    if (const int ess = moduleOf (plain, ModuleType::deEsser); ess >= 0) check (around.amount (ess) == 0.0f && plain.amount (ess) == 1.0f, "nor soften its s again");
+    const int tune = moduleOf (around, ModuleType::tune);
+    around.applyEasyMix();
+    check (tune < 0 || around.amount (tune) == 0.0f, "mixing again does not add up");
+    around.undoEasyMix();
+    check (tune < 0 || around.amount (tune) == 1.0f, "Undo brings the style's tuner back");
+    juce::MemoryBlock data;
+    ignoring.getStateInformation (data);
+    PluginProcessor q;
+    q.setStateInformation (data.getData(), (int) data.getSize());
+    check (! q.easyMix().chains && plain.easyMix().chains, "the choice is saved with the project");
+}
+
+TEST_GROUP ("easymix")
+{
+    using T = TrackStrip;
+    const auto song = sig::song (8.0);
+    PluginProcessor p;
+    prepare (p, sig::kSongRate, 512);
+    p.startEasyListening();
+    renderTracks (p, song);
+    const int sang = p.finishEasyListening();
+    check (sang == 6, "%d of 6 tracks heard in eight seconds", sang);
+    juce::StringArray roles;
+    for (int t = 0; t < 6; ++t) roles.add (p.trackParameter (t, T::role).getCurrentValueAsText());
+    check (roles.joinIntoString (" ") == "Lead Double Double Harmony Harmony Ad-lib", "roles: %s", roles.joinIntoString (", ").toRawUTF8());
+
+    p.findParameter ("input.trim")->setNatural (4.0f);
+    const auto before = p.captureSession().toXml()->toString();
+    const auto start = juce::Time::getMillisecondCounterHiRes();
+    p.applyEasyMix();
+    const double took = juce::Time::getMillisecondCounterHiRes() - start;
+    check (took < 400.0, "setting the mix takes %.0f ms", took);
+    float low = 100.0f, high = -100.0f;
+    const auto readings = p.easyMix().readings;
+    for (int t = 0; t < 5; ++t) { const float x = readings[(std::size_t) t].peak + p.trackParameter (t, T::input).natural(); low = std::min (low, x); high = std::max (high, x); }
+    check (std::abs (low + 9.0f) < 0.2f && std::abs (high + 9.0f) < 0.2f && p.findParameter ("input.trim")->natural() == 0.0f, "loud words of the first five tracks now arrive between %.1f and %.1f dBFS", low, high);
+    bool untouched = true;
+    for (const int t : { 6, 7 }) for (int i = 0; i < T::numParams; ++i) untouched = untouched && p.trackParameter (t, i).natural() == p.trackParameter (t, i).spec().def;
+    check (untouched, "inputs without a voice stay as they were");
+    check (p.canUndoEasyMix(), "it can be undone");
+    p.undoEasyMix();
+    check (p.captureSession().toXml()->toString() == before && ! p.canUndoEasyMix(), "Undo brings back every value exactly");
+
+    // The balance that leaves the plugin, for every style.
+    auto easy = p.easyMix();
+    easy.mode = 1;
+    p.setEasyMix (easy);
+    const float share = 8.0f * std::log10 (2.0f);
+    float worst = 0.0f;
+    for (std::size_t style = 0; style < presets::factoryChains().size(); style += presets::kRoles * (style < 27 ? 1 : 23)) // All of the first ones, and a few of every kind.
+    {
+        const auto& preset = presets::factoryChains()[style];
+        p.loadPreset (preset);
+        for (int t = 0; t < 6; ++t) p.trackParameter (t, T::solo).setNatural (0.0f);
+        p.applyEasyMix();
+        const auto alone = [&] (int t)
+        {
+            for (int k = 0; k < 6; ++k) p.trackParameter (k, T::solo).setNatural (k == t ? 1.0f : 0.0f);
+            p.reset();
+            return sig::loudness (renderTracks (p, song)[0]);
+        };
+        const float lead = alone (0), backs = alone (1) - lead, wanted = easy.inputs[easymix::doubles] - share;
+        worst = std::max (worst, std::abs (backs - wanted));
+        info ("%-14s lead %.1f dB, a double %.1f dB below it (wanted %.1f)", juce::String (preset.name).toRawUTF8(), lead, -backs, -wanted);
+    }
+    check (worst < 3.0f, "in all styles the balance is right within %.1f dB", worst);
+
+    {
+        // Without listening it still sets everything but the input volumes.
+        PluginProcessor q;
+        prepare (q, sig::kSongRate, 512);
+        renderTracks (q, { song[0], song[1] });
+        auto e = q.easyMix();
+        easymix::applyFx (e.inputs, 2);
+        q.setEasyMix (e);
+        q.applyEasyMix();
+        check (q.trackParameter (1, T::comp).natural() > 50.0f && q.trackParameter (1, T::input).natural() == 0.0f && q.trackParameter (2, T::comp).natural() == 0.0f, "a preset without listening: effects set on the tracks in use, input volumes untouched");
+        q.startEasyListening();
+        renderTracks (q, { Buffer (48000), Buffer (48000) });
+        check (q.finishEasyListening() == 0 && q.captureSession().easyMix.inputs == e.inputs, "listening to silence changes nothing");
+    }
+}
+
 TEST_GROUP ("presets")
 {
     const double rate = 48000.0;
@@ -428,7 +810,7 @@ TEST_GROUP ("presets")
                 else if (std::abs (q->spec().clamp (v.value) - v.value) > 1.0e-4f) { ++outside; info ("%s: %s = %g is out of range", preset.name.toRawUTF8(), v.id.toRawUTF8(), v.value); }
             }
     }
-    check (chains.size() == 30 && ids.size() == 30 && unknown == 0 && outside == 0, "%d chain presets and %d module presets: every value exists and is in range", (int) chains.size(), singles);
+    check (chains.size() == 630 && ids.size() == 630 && unknown == 0 && outside == 0, "%d chain presets and %d module presets: every value exists and is in range", (int) chains.size(), singles);
 
     // Every chain on the same voice, at the level the presets are made for.
     Buffer voice = sig::phrase (rate, 5.0);
@@ -442,7 +824,7 @@ TEST_GROUP ("presets")
         p.loadPreset (chains[i]);
         prepare (p, rate, 512);
         const auto y = render (p, voice, voice, 512);
-        results.emplace_back (y.getReadPointer (0), y.getReadPointer (0) + y.getNumSamples());
+        if (i % 3 == 0) results.emplace_back (y.getReadPointer (0), y.getReadPointer (0) + y.getNumSamples()); // Leads only: 630 against each other takes minutes.
         const double level = loudnessDb (y.getReadPointer (0), voice.size(), rate) - before, target = i % 3 == 2 ? 0.0 : 3.0;
         worst = std::max (worst, std::abs (level - target));
         loudest = std::max (loudest, (double) y.getMagnitude (0, y.getNumSamples()));
@@ -460,7 +842,8 @@ TEST_GROUP ("presets")
             double dot = 0.0, aa = 0.0, bb = 0.0;
             for (std::size_t n = 24000; n < voice.size(); ++n) { dot += results[a][n] * results[b][n]; aa += results[a][n] * results[a][n]; bb += results[b][n] * results[b][n]; }
             const double difference = 10.0 * std::log10 (1.0 - dot * dot / (aa * bb) + 1.0e-12);
-            if (closest == 100.0 || difference < closest) { closest = difference; pair = chains[a].id + " and " + chains[b].id; }
+            if (difference < -22.0) info ("too alike: %s and %s, %.1f dB", chains[3 * a].id.toRawUTF8(), chains[3 * b].id.toRawUTF8(), difference);
+            if (closest == 100.0 || difference < closest) { closest = difference; pair = chains[3 * a].id + " and " + chains[3 * b].id; }
         }
     check (closest > -22.0, "the two most similar (%s) still differ by %.1f dB of their level", pair.toRawUTF8(), closest);
 
@@ -790,6 +1173,144 @@ TEST_GROUP ("editor")
 
     const auto ownMovable = [&] { auto v = movableSlots (p); std::erase_if (v, [&] (int s) { return p.modules()[s].info().type == ModuleType::hosted; }); return v; };
 
+    // Tracks and Easy Mix, in a window of its own.
+    {
+        PluginProcessor q;
+        prepare (q, rate, 512);
+        std::unique_ptr<juce::AudioProcessorEditor> window (q.createEditorAndMakeActive());
+        auto& ed = dynamic_cast<ui::Editor&> (*window);
+        ed.setSize (ui::Editor::kBaseWidth, ui::Editor::kBaseHeight);
+        const auto snap = [&] (const char* name)
+        {
+            const auto image = ed.createComponentSnapshot (ed.getLocalBounds(), true, 1.5f);
+            const auto file = shots.getChildFile (juce::String (name) + ".png");
+            file.deleteFile();
+            juce::FileOutputStream stream (file);
+            check (stream.openedOk() && juce::PNGImageFormat().writeImageToStream (image, stream), "screenshot %s", name);
+        };
+        const auto click = [&] (juce::Component& in, const juce::String& name)
+        {
+            auto* const b = dynamic_cast<juce::TextButton*> (findComponent (in, [&] (juce::Component& c) { auto* const t = dynamic_cast<juce::TextButton*> (&c); return t != nullptr && t->isVisible() && t->getButtonText() == name; }));
+            if (b == nullptr) { check (false, "button %s is there", name.toRawUTF8()); return; }
+            if (b->getClickingTogglesState()) b->setToggleState (! b->getToggleState(), juce::sendNotificationSync); else b->onClick();
+        };
+        click (ed, "Tracks");
+        auto& view = ed.tracksView();
+        check (view.isVisible() && ! ed.simpleView().isVisible() && ! ed.chainStrip().isVisible() && q.tracksView, "Tracks opens the view with all inputs");
+        ed.refresh (0.02);
+        snap ("tracks-first");
+        const auto song = sig::song (8.0);
+        const auto run = [&]
+        {
+            for (std::size_t at = 0; at + 4800 <= song[0].size(); at += 4800)
+            {
+                std::vector<Buffer> piece;
+                for (const auto& t : song) piece.emplace_back (t.begin() + (std::ptrdiff_t) at, t.begin() + (std::ptrdiff_t) at + 4800);
+                renderTracks (q, piece);
+                ed.refresh (0.1);
+            }
+        };
+        click (view, "Listen");
+        run();
+        snap ("tracks-listening");
+        check (q.tracks().isListening() && q.trackParameter (1, TrackStrip::level).natural() == 0.0f, "Listen waits for the end of the part");
+        for (int i = 0; i < 20; ++i) ed.refresh (0.1);
+        check (! q.tracks().isListening() && q.trackParameter (1, TrackStrip::input).natural() > 5.0f, "when the song stops, the mix is set by itself: track 2 %+.1f dB", q.trackParameter (1, TrackStrip::input).natural());
+        run();
+        snap ("tracks-auto");
+        click (view, "Presets");
+        click (view, "Trap");
+        check (q.easyMix().mix == 2 && q.trackParameter (1, TrackStrip::comp).natural() > 60.0f, "one click on a mix sets all tracks");
+        run();
+        snap ("tracks-presets");
+        auto* const box = dynamic_cast<juce::ComboBox*> (findComponent (view, [] (juce::Component& c) { return c.getTitle() == "FX gain preset"; }));
+        const float wet = q.trackParameter (1, TrackStrip::reverb).natural();
+        box->setSelectedId (1, juce::sendNotificationSync);
+        check (q.trackParameter (1, TrackStrip::reverb).natural() == -60.0f && wet > -60.0f && q.trackParameter (1, TrackStrip::comp).natural() > 60.0f && q.easyMix().mix == -1, "FX gain Dry takes the reverb away and nothing else");
+        click (view, "Advanced");
+        auto* const slider = dynamic_cast<juce::Slider*> (findComponent (view, [] (juce::Component& c) { return c.getTitle() == "Easy Mix Doubles"; }));
+        const float level = q.trackParameter (1, TrackStrip::level).natural();
+        slider->setValue (slider->getValue() - 6.0, juce::sendNotificationSync);
+        for (int i = 0; i < 5; ++i) ed.refresh (0.1);
+        check (std::abs (q.trackParameter (1, TrackStrip::level).natural() - level + 6.0f) < 0.05f && q.easyMix().gain == -1, "Advanced: doubles 6 dB down moves track 2 by %+.1f dB", q.trackParameter (1, TrackStrip::level).natural() - level);
+        run();
+        snap ("tracks-advanced");
+        q.trackParameter (4, TrackStrip::role).setNatural (4.0f);
+        click (view, "Mix again");
+        check (std::abs (q.trackParameter (4, TrackStrip::pan).natural()) < 1.0f && q.trackParameter (3, TrackStrip::pan).natural() < 0.0f, "Mix again follows a role that was corrected");
+        click (view, "Undo");
+        check (q.trackParameter (1, TrackStrip::input).natural() == 0.0f && q.trackParameter (1, TrackStrip::level).natural() == 0.0f, "Undo goes back to before Easy Mix");
+        click (view, "M");
+        check (q.trackParameter (0, TrackStrip::mute).natural() == 1.0f, "M mutes the track it belongs to");
+        // Choosing the tracks of the song.
+        snap ("tracks-main");
+        click (view, "Main");
+        check (! q.isMain (0), "Main on a strip switches it off for that track");
+        click (ed, "Choose tracks");
+        snap ("choose-by-hand");
+        click (view, "Close");
+        auto fake = FakeSong::with ({ "Drums", "Lead Vocal", "Dub L", "Dub R", "808", "Harmony", "Ad-libs", "Synth", "Audio 9" });
+        auto& listed = *fake;
+        q.setHostTracks (std::move (fake));
+        click (ed, "Choose tracks");
+        snap ("choose");
+        auto* const row = dynamic_cast<juce::Button*> (findComponent (view, [] (juce::Component& c) { return dynamic_cast<juce::Button*> (&c) != nullptr && c.getName() == "Dub R"; }));
+        auto* const lead = dynamic_cast<juce::Button*> (findComponent (view, [] (juce::Component& c) { return c.getTitle() == "Lead Vocal Main"; }));
+        auto* const harmony = dynamic_cast<juce::Button*> (findComponent (view, [] (juce::Component& c) { return c.getTitle() == "Harmony Main"; }));
+        check (row != nullptr && lead != nullptr && harmony != nullptr && lead->getToggleState() && ! harmony->getToggleState(), "the list shows the tracks, with the lead marked as main");
+        if (row != nullptr && lead != nullptr && harmony != nullptr)
+        {
+            row->onClick(); lead->onClick(); harmony->onClick();
+            click (view, "Send tracks");
+            check (listed.tracks[3].input == -1 && listed.tracks[5].input == 0 && listed.tracks[1].input > 0 && q.isMain (0) && ! q.isMain (listed.tracks[1].input), "a track taken out stays out, and the harmony is now the main voice");
+        }
+        for (int i = 0; i < 12; ++i) ed.refresh (0.1);
+        snap ("tracks-named");
+        // The plugins on the tracks.
+        click (view, "Chains");
+        snap ("chains-none");
+        click (view, "Back");
+        struct Song final : HostTracks
+        {
+            std::vector<Track> list() override { return { { "a", "Lead Vocal", 0, true, false, false }, { "b", "Dub L", 1, true, false, false }, { "c", "Vocal Mix", -1, false, true, false } }; }
+            bool connect (const std::vector<juce::String>&, const std::function<void()>&) override { return true; }
+            std::vector<chainreader::Plugin> chain (int input) override
+            {
+                if (input > 1) return {};
+                using S = std::vector<std::pair<std::string, std::string>>;
+                std::vector<chainreader::Plugin> list;
+                const auto put = [&list] (const char* name, S s, bool on = true)
+                {
+                    auto& p = list.emplace_back();
+                    p.name = name; p.on = on;
+                    for (auto& x : s) p.controls.push_back (x.first);
+                    p.text = [s] (int i) { return s[(std::size_t) i].second; };
+                };
+                const S eq { { "Band 1 Used", "Used" }, { "Band 1 Frequency", "100.00 Hz" }, { "Band 1 Gain", "0.00 dB" }, { "Band 1 Shape", "Low Cut" }, { "Band 2 Used", "Used" }, { "Band 2 Frequency", "10000 Hz" }, { "Band 2 Gain", "+4.00 dB" }, { "Band 2 Shape", "High Shelf" } };
+                put ("VST3: Pro-Q 3 (FabFilter)", eq);
+                put ("VST3: Pro-C 2 (FabFilter)", { { "Threshold", "-24.00 dB" }, { "Ratio", "4.00:1" } });
+                if (input == 0) put ("VST3: Auto-Tune Pro (Antares)", { { "Key", "A" }, { "Scale", "Minor" }, { "Retune Speed", "20" } });
+                put ("VST3: Pro-DS (FabFilter)", { { "Range", "6.00 dB" } }, input == 0);
+                if (input == 1) put ("VST3: Mystery Box (Nobody)", {});
+                return list;
+            }
+        };
+        q.setHostTracks (std::make_unique<Song>());
+        for (int i = 0; i < 12; ++i) ed.refresh (0.1);
+        click (view, "Chains");
+        snap ("chains");
+        click (view, "Work around them");
+        check (! q.easyMix().chains, "Work around them switches the use of the chains off");
+        click (view, "Work around them");
+        click (view, "Back");
+        for (int i = 0; i < 12; ++i) ed.refresh (0.1);
+        click (view, "Auto");
+        snap ("tracks-auto-chains");
+        click (ed, "Simple");
+        check (! view.isVisible() && ed.simpleView().isVisible() && ! q.tracksView, "and back to the simple view");
+        closeEditor (q, window);
+    }
+
     // The view everyone starts with.
     {
         auto& simple = editor->simpleView();
@@ -806,13 +1327,13 @@ TEST_GROUP ("editor")
                 button (presets::roleNames[r])->onClick();
                 reached += p.presetId() == presets::factoryChains()[i + (std::size_t) r].id && ! p.isPresetEdited();
             }
-        check (reached == 30, "%d of 30 sounds reached with one click on a style and one on a role", reached);
+        check (reached == 630, "%d of 630 sounds reached with one click on a style and one on a role", reached);
         button ("Lead")->onClick();
         simple.stepStyle (1);
         const bool wrapped = p.presetId() == presets::factoryChains()[0].id;
         simple.stepStyle (-1);
         simple.stepStyle (-1);
-        check (wrapped && p.presetId() == presets::factoryChains()[24].id, "the arrows step through the styles, also around the ends");
+        check (wrapped && p.presetId() == presets::factoryChains()[presets::factoryChains().size() - 6].id, "the arrows step through the styles, also around the ends");
         button ("Heavy Trap")->onClick();
         play();
 
@@ -826,14 +1347,51 @@ TEST_GROUP ("editor")
         // Auto Level on a voice that is far too quiet, and on silence.
         const Buffer loud = std::exchange (voice, sig::phrase (rate, 6.4));
         sig::scaleToPeak (voice, 0.05);
-        editor->startAutoLevel();
-        play(); play();
+        const auto check1 = [&]
+        {
+            editor->startVoiceCheck();
+            play(); play();
+            p.syncWithMaster();
+            p.voiceCheck().finish();
+            for (int i = 0; i < 2000 && p.voiceCheck().isBusy(); ++i) { p.syncWithMaster(); juce::Thread::sleep (2); }
+        };
+        check1();
         const float trim = p.findParameter ("input.trim")->natural();
-        check (std::abs (trim - 17.0f) < 3.0f, "Auto Level on a voice peaking at -26 dBFS sets the trim to %+.1f dB, so the loudest words reach the zone", trim);
+        check (std::abs (trim - 17.0f) < 3.0f, "Voice Check on a voice peaking at -26 dBFS sets the trim to %+.1f dB, so the loudest words reach the zone", trim);
+        for (int i = 0; i < 3; ++i) editor->refresh (0.1);
+        shoot ("voice_check", 1.5f);
+        check (editor->voiceCard().isVisible() && ! p.voiceCheck().items().empty(), "and the card says what was done");
+        editor->startVoiceCheck();
+        play();
+        editor->refresh (0.1);
+        shoot ("voice_check_listening", 1.5f);
+        editor->startVoiceCheck(); // The second press ends it.
+        for (int i = 0; i < 2000 && p.voiceCheck().isBusy(); ++i) { p.syncWithMaster(); juce::Thread::sleep (2); }
+        const auto topButton = [&] (const juce::String& title) { return dynamic_cast<juce::Button*> (findComponent (*editor, [&] (juce::Component& c) { return c.getTitle() == title; })); };
+        const float set = p.findParameter ("input.trim")->natural();
+        p.findParameter ("input.trim")->beginChangeGesture(); p.findParameter ("input.trim")->setNatural (3.0f); p.findParameter ("input.trim")->endChangeGesture();
+        topButton ("Undo last change")->onClick();
+        check (p.findParameter ("input.trim")->natural() == set, "the arrow in the top bar takes the last change back");
+        topButton ("Redo change")->onClick();
+        check (p.findParameter ("input.trim")->natural() == 3.0f, "and the other one brings it again");
+        topButton ("Undo last change")->onClick();
+        button ("Compare")->onClick();
+        const bool raw = p.isComparing();
+        button ("Compare")->onClick();
+        button ("B")->onClick();
+        const bool onB = p.side() == 1;
+        button ("A")->onClick();
+        check (raw && ! p.isComparing() && onB && p.side() == 0, "Compare, A and B work from the top bar");
+        editor->fileDragEnter ({ "C:/beat.wav" }, 10, 10);
+        shoot ("drop_beat", 1.0f);
+        editor->fileDragExit ({});
+        check (editor->isInterestedInFileDrag ({ "C:/beat.wav" }) && ! editor->isInterestedInFileDrag ({ "C:/text.txt" }) && ! editor->isInterestedInFileDrag ({ "C:/a.wav", "C:/b.wav" }), "one song file may be dropped, nothing else");
+        editor->voiceCard().setVisible (true);
         std::fill (voice.begin(), voice.end(), 0.0f);
-        editor->startAutoLevel();
-        for (int i = 0; i < 5; ++i) play();
-        check (p.findParameter ("input.trim")->natural() == trim, "on silence it changes nothing");
+        check1();
+        editor->voiceCard().setVisible (false);
+        check (p.voiceCheck().now() == VoiceCheck::State::failed && p.findParameter ("input.trim")->natural() == set, "on silence it changes nothing (state %d, trim %.2f, was %.2f)", (int) p.voiceCheck().now(), p.findParameter ("input.trim")->natural(), set);
+        p.voiceCheck().takeBack();
         p.findParameter ("input.trim")->setNatural (0.0f);
         voice = loud;
         play();
@@ -842,6 +1400,7 @@ TEST_GROUP ("editor")
         // The key of the song: shown when the style is tuned, never touched by a preset.
         const auto keyBox = [&] { return dynamic_cast<juce::ComboBox*> (findComponent (simple, [] (juce::Component& c) { return c.getTitle() == "Tune Key" && c.getParentComponent()->isVisible(); })); };
         if (auto* const box = keyBox()) box->setSelectedItemIndex (9, juce::sendNotificationSync);
+        shoot ("simple_tuned", 1.5f);
         const bool keySet = p.findParameter ("tune.1.key")->natural() == 9.0f && ! p.isPresetEdited();
         button ("Clean Start")->onClick();
         const bool hidden = keyBox() == nullptr;
@@ -1210,42 +1769,53 @@ TEST_GROUP ("editor")
 TEST_GROUP ("host-threads")
 {
     // Some hosts save, load and automate from other threads while audio runs.
-    PluginProcessor p;
-    prepare (p, 48000.0, 256);
-    std::atomic<bool> stop { false }, finite { true };
-    std::atomic<int> blocks { 0 };
-    std::thread audio ([&]
+    // A beat goes around the ceiling on purpose, so with one only broken sound counts.
+    for (const bool beat : { false, true })
     {
-        const Buffer v = sig::phrase (48000.0, 1.0);
-        juce::MidiBuffer midi;
-        for (std::size_t i = 0; ! stop; i = (i + 256) % (v.size() - 256))
+        PluginProcessor p;
+        prepare (p, 48000.0, 256);
+        std::atomic<bool> stop { false }, finite { true };
+        std::atomic<float> loudest { 0.0f };
+        std::atomic<int> blocks { 0 };
+        std::thread audio ([&]
         {
-            Audio block (2, 256);
-            block.copyFrom (0, 0, v.data() + i, 256);
-            block.copyFrom (1, 0, v.data() + i, 256);
-            p.processBlock (block, midi);
-            const auto level = block.getMagnitude (0, 256);
-            if (! std::isfinite (level) || level > 1.001f) finite = false;
-            ++blocks;
+            const Buffer v = sig::phrase (48000.0, 1.0);
+            juce::MidiBuffer midi;
+            for (std::size_t i = 0; ! stop; i = (i + 256) % (v.size() - 256))
+            {
+                Audio block (2, 256);
+                block.copyFrom (0, 0, v.data() + i, 256);
+                block.copyFrom (1, 0, v.data() + i, 256);
+                p.processBlock (block, midi);
+                for (int ch = 0; ch < 2; ++ch) for (int n = 0; n < 256; ++n) if (! std::isfinite (block.getSample (ch, n))) finite = false; // Asking for the peak can miss it.
+                loudest = std::max (loudest.load(), block.getMagnitude (0, 256));
+                ++blocks;
+            }
+        });
+        std::thread saver ([&] { while (! stop) { juce::MemoryBlock m; p.getStateInformation (m); } });
+        std::mt19937 rng (2);
+        std::vector<juce::MemoryBlock> sessions (6);
+        for (std::size_t n = 0; n < sessions.size(); ++n)
+        {
+            PluginProcessor other;
+            randomise (other, rng);
+            for (int t = 0; t < kTracks; ++t) other.setBeat (t, beat && n % 2 == 0);
+            other.getStateInformation (sessions[n]);
         }
-    });
-    std::thread saver ([&] { while (! stop) { juce::MemoryBlock m; p.getStateInformation (m); } });
-    std::mt19937 rng (2);
-    std::vector<juce::MemoryBlock> sessions (6);
-    for (auto& s : sessions) { PluginProcessor other; randomise (other, rng); other.getStateInformation (s); }
-    int loads = 0;
-    const auto end = juce::Time::getMillisecondCounter() + 3000;
-    while (juce::Time::getMillisecondCounter() < end)
-    {
-        const auto& s = sessions[rng() % sessions.size()];
-        p.setStateInformation (s.getData(), (int) s.getSize());
-        ++loads;
-        juce::Thread::sleep (3);
+        int loads = 0;
+        const auto end = juce::Time::getMillisecondCounter() + 3000;
+        while (juce::Time::getMillisecondCounter() < end)
+        {
+            const auto& s = sessions[rng() % sessions.size()];
+            p.setStateInformation (s.getData(), (int) s.getSize());
+            ++loads;
+            juce::Thread::sleep (3);
+        }
+        stop = true;
+        audio.join();
+        saver.join();
+        check (finite && blocks > 100 && (beat || loudest <= 1.001f), "%s: %d sessions loaded while %d blocks played and another thread kept saving: output stays finite, loudest %.3f", beat ? "with a beat" : "voices only, under the ceiling", loads, blocks.load(), loudest.load());
     }
-    stop = true;
-    audio.join();
-    saver.join();
-    check (finite && blocks > 100, "%d sessions loaded while %d blocks played and another thread kept saving: output stays finite and under the ceiling", loads, blocks.load());
 }
 
 namespace

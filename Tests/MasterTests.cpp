@@ -1,6 +1,7 @@
 #include "Master/Mastering.h"
 
 #include "MasterSignals.h"
+#include "Master/KeyFinder.h"
 #include "Master/Match.h"
 #include "TestFramework.h"
 
@@ -613,6 +614,91 @@ TEST_GROUP ("path")
     }
 }
 
+namespace
+{
+    /// Drums, a bass and chords with overtones. The chords are given in semitones above the key note.
+    struct Chord { int root; bool minor; };
+    Song songInKey (int note, const std::vector<Chord>& chords, double rate, double cents = 0.0, bool music = true, double seconds = 16.0, double grit = 0.0)
+    {
+        Song s;
+        s.rate = rate;
+        for (auto& c : s.channels) c.resize ((std::size_t) (seconds * rate));
+        std::mt19937 rng (5);
+        std::uniform_real_distribution<double> u (-1.0, 1.0);
+        const double tune = std::pow (2.0, cents / 1200.0);
+        for (std::size_t i = 0; i < s.length(); ++i)
+        {
+            const double t = (double) i / rate, beat = std::fmod (t, 0.5), hat = std::fmod (t, 0.25);
+            const auto& chord = chords[(std::size_t) (t / 2.0) % chords.size()];
+            const double fade = std::min (1.0, 20.0 * std::fmod (t, 2.0));
+            const auto tone = [&] (int semitone, double level, int overtones)
+            {
+                const double f = 440.0 * tune * std::pow (2.0, (note + chord.root + semitone - 9) / 12.0);
+                double sum = 0.0;
+                for (int h = 1; h <= overtones; ++h) if (h * f < 0.4 * rate) sum += std::sin (2.0 * sig::kPi * h * f * t + h) / h;
+                return level * sum;
+            };
+            double x = 0.35 * std::exp (-beat * 14.0) * std::sin (2.0 * sig::kPi * 55.0 * beat) + 0.08 * std::exp (-hat * 60.0) * u (rng) + (std::fmod (t + 0.5, 1.0) < 0.15 ? 0.15 * u (rng) : 0.0);
+            double side = 0.0;
+            if (music)
+            {
+                x += grit * fade * std::tanh (3.0 * tone (-36, 1.0, 1)); // An 808 driven hard, with strong odd overtones.
+                x += fade * (tone (-36, 0.2, 4) + tone (-12, 0.07, 6) + tone (-5, 0.06, 6));
+                side = fade * tone (chord.minor ? -9 : -8, 0.05, 6);
+            }
+            s.channels[0][i] = (float) (x + 1.2 * side);
+            s.channels[1][i] = (float) (x + 0.8 * side);
+        }
+        return s;
+    }
+    const std::vector<Chord> kInMajor { { 0, false }, { 5, false }, { 7, false }, { 0, false } }, kInMinor { { 0, true }, { 5, true }, { 7, true }, { 0, true } };
+}
+
+TEST_GROUP ("key")
+{
+    const std::atomic<bool> never { false };
+    const auto nameOf = [] (const std::optional<SongKey>& k) { return k ? k->text() : std::string ("no clear key"); };
+    int right = 0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const auto wanted = *SongKey::fromIndex (i);
+        const auto found = findKey (songInKey (wanted.note, wanted.minor ? kInMinor : kInMajor, 48000.0), never);
+        if (found == wanted) ++right; else info ("%s was heard as %s", wanted.text().c_str(), nameOf (found).c_str());
+    }
+    check (right == 24, "%d of 24 keys are found below drums and bass", right);
+    right = 0;
+    for (int i = 0; i < 24; ++i)
+    {
+        const auto wanted = *SongKey::fromIndex (i);
+        const auto found = findKey (songInKey (wanted.note, wanted.minor ? kInMinor : kInMajor, 48000.0, 0.0, true, 16.0, 0.4), never);
+        if (found == wanted) ++right; else info ("%s was heard as %s", wanted.text().c_str(), nameOf (found).c_str());
+    }
+    check (right == 24, "%d of 24 with a loud, driven 808", right);
+
+    const SongKey a { 9, true };
+    for (const double rate : { 44100.0, 88200.0, 96000.0, 192000.0 })
+        check (findKey (songInKey (9, kInMinor, rate, 0.0, true, 8.0), never) == a, "A minor at %.1f kHz", rate / 1000.0);
+    for (const double cents : { -40.0, -31.8, 20.0, 40.0 }) // 432 Hz is 31.8 cents below.
+        check (findKey (songInKey (9, kInMinor, 48000.0, cents), never) == a, "A minor, tuned %+.0f cents", cents);
+
+    // These four chords belong to a key and its relative alike. Both have the same notes.
+    const auto either = findKey (songInKey (9, { { 0, true }, { 8, false }, { 3, false }, { 10, false } }, 48000.0), never);
+    check (either == a || either == SongKey { 0, false }, "Am F C G is heard as %s", nameOf (either).c_str());
+
+    check (! findKey (songInKey (0, kInMajor, 48000.0, 0.0, false), never), "drums alone have no key");
+    Song quiet;
+    for (auto& c : quiet.channels) c.assign (480000, 0.0f);
+    check (! findKey (quiet, never), "silence has no key");
+    for (auto& c : quiet.channels) c.resize (100);
+    check (! findKey (quiet, never), "nor has a hundredth of a second");
+    std::mt19937 rng (8);
+    std::normal_distribution<float> n (0.0f, 0.1f);
+    Song noise;
+    for (auto& c : noise.channels) { c.resize (480000); for (auto& v : c) v = n (rng); }
+    check (! findKey (noise, never), "nor has noise");
+    const std::atomic<bool> stopped { true };
+    check (! findKey (songInKey (9, kInMinor, 48000.0, 0.0, true, 4.0), stopped), "stops when asked to");
+}
 TEST_GROUP ("match")
 {
     const std::atomic<bool> never { false };

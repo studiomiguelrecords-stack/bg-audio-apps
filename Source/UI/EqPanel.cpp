@@ -224,6 +224,7 @@ namespace
                     && (best < 0 || std::abs (nodePosition (b).x - p.x) < std::abs (nodePosition (best).x - p.x))) best = b;
             if (best < 0 && typeOf (selected) == Eq::BandType::bell && isIdle (selected)) best = selected;
             if (best < 0) return;
+            const PluginProcessor::Edit edit (processor, "New EQ point");
             setOnce (best, Eq::freq, hzForX (p.x));
             setOnce (best, Eq::gain, gainForY (p.y));
             setOnce (best, Eq::bandOn, 1.0f);
@@ -477,7 +478,7 @@ namespace
             Plate() { setInterceptsMouseClicks (true, false); }
             void paint (juce::Graphics& g) override
             {
-                drawFaceplate (g, getLocalBounds().toFloat().reduced (3.0f), 14.0f, tint, false);
+                drawFaceplate (g, getLocalBounds().toFloat().reduced (3.0f), 14.0f, tint);
                 g.setColour (tint.withAlpha (0.8f));
                 g.fillRoundedRectangle (juce::Rectangle<float> (46.0f, 3.0f).withCentre ({ 0.5f * (float) getWidth(), 6.0f }), 1.5f);
                 g.setColour (tint);

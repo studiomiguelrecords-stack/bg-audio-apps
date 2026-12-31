@@ -1,10 +1,13 @@
 #pragma once
 
+#include "../Link/HostSong.h"
+#include "../Link/Link.h"
 #include "../Plugin/SlotParameter.h"
 #include "MasterPresets.h"
 
 #include <juce_audio_utils/juce_audio_utils.h>
 
+#include <map>
 #include <mutex>
 
 namespace bgvl::master
@@ -84,6 +87,18 @@ public:
     bool canMatch() const { return current != nullptr && currentPhase == Phase::ready; }
     juce::String matchedTo() const;              ///< Name of that song. Empty once another style is chosen.
 
+    /// The key of the song at hand, or of the last one. Empty while unknown or not clear.
+    std::optional<SongKey> songKey() const;
+    bool isKeyUnclear() const { return keySearched && current != nullptr && ! songKey(); }
+
+    // --- BG Vocal Lab in the same song -----------------------------------------
+
+    struct Vocals { int count = 0; float gainDb = 0.0f; }; ///< With several, the mean of their output gains.
+    Vocals vocals() const;
+    void nudgeVocals (float dB) { link.nudgeVoices (dB); }
+    bool vocalHasChanged() const; ///< Since the song was heard, so its level is out of date.
+    void syncWithVocals();        ///< Driven by a timer, or by tests.
+
     /// Brings the original to the loudness of the master, as far as it has room.
     void updateOriginalGain();
 
@@ -99,6 +114,7 @@ public:
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypass; }
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override { return &hostSong; }
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
     juce::AudioProcessorEditor* createEditor() override;
@@ -138,6 +154,8 @@ private:
     std::optional<Report> measured;
     std::vector<float> measuredValues; ///< The settings that the report belongs to.
     bool estimate = false;
+    std::optional<SongKey> foundKey;
+    bool heardFromDaw = false, vocalChanged = false; ///< About the song that the report belongs to.
 
     Phase currentPhase = Phase::empty;
     juce::String lastProblem, name;
@@ -147,6 +165,15 @@ private:
     std::shared_ptr<const Song> current, finished;
     double changedAt = -1.0; ///< When the settings last changed, until the song is measured again.
     int work = 0;            ///< Number of the newest job. Results of older ones are dropped.
+    bool keySearched = false;
+
+    HostSong hostSong;
+    link::Member link { link::Member::Kind::master };
+    using Changes = std::map<std::uint32_t, std::uint32_t>; ///< How often each vocal has changed.
+    std::optional<Changes> whileListening;
+    Changes knownVocals;
+    bool vocalsComplete = false; ///< No others belong to the song that was heard. Unknown after a project was opened.
+    juce::TimedCallback linkTimer { [this] { syncWithVocals(); } };
 
     // Audio thread, playing.
     juce::SpinLock playLock;

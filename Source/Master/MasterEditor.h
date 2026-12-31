@@ -185,6 +185,11 @@ private:
     juce::ButtonParameterAttachment bypassAttachment;
     juce::TextButton mainButton, secondButton, closeButton { "Close Song" };
 
+    // BG Vocal Lab in the same song. There while one is connected.
+    juce::TextButton quieter { "-" }, louder { "+" }, vocalChanged { "Vocal changed, listen again" };
+    juce::String connected, vocalLabel, vocalGain, shownKey;
+    void refreshVocals();
+
     SongView songView;
     ResultView resultView;
     LoudnessDial dial;

@@ -5,7 +5,7 @@ out/
 *.user
 *.log
 CMakeUserPresets.json
-Plugin/
+/Plugin/
 __pycache__/
 .pytest_cache/
 last run.log

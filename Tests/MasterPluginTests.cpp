@@ -378,6 +378,127 @@ TEST_GROUP ("m-listen")
     check (p.phase() == Phase::empty && p.problem().isNotEmpty(), "one second: \"%s\"", p.problem().toRawUTF8());
 }
 
+TEST_GROUP ("m-link")
+{
+    using link::Member;
+    // The chords of a song in A minor, so that there is a key to find.
+    Song song;
+    song.rate = 48000.0;
+    for (auto& c : song.channels) c.resize (48000 * 12);
+    const int roots[] = { -12, -7, -5, -12 };
+    for (std::size_t i = 0; i < song.length(); ++i)
+    {
+        const double t = (double) i / song.rate;
+        double x = 0.0;
+        for (const int step : { -24, 0, 3, 7 })
+            for (int h = 1; h <= 4; ++h) x += 0.05 / h * std::sin (2.0 * sig::kPi * h * t * 440.0 * std::pow (2.0, (roots[(int) (t / 2.0) % 4] + step) / 12.0));
+        for (auto& c : song.channels) c[i] = (float) x;
+    }
+    MasterProcessor p;
+    prepare (p, 48000.0, 480);
+    p.syncWithVocals();
+    check (p.vocals().count == 0 && ! p.songKey() && ! p.vocalHasChanged(), "alone: no vocal, no key, no notice");
+
+    auto voice = std::make_unique<Member> (Member::Kind::voice);
+    voice->publishGain (-1.5f);
+    p.syncWithVocals();
+    check (p.vocals().count == 1 && std::abs (p.vocals().gainDb + 1.5f) < 0.01f && voice->partners() == 1, "connected to one vocal at %.1f dB", p.vocals().gainDb);
+
+    PlayHead head;
+    const auto listen = [&] (const std::function<void (std::size_t)>& during = {})
+    {
+        p.startListening();
+        head.playing = true;
+        play (p, song, 480, &head, [&] (std::size_t at) { head.at = (std::int64_t) at; if (at % 48000 == 0) pumpMessages (60); if (during) during (at); });
+        head.playing = false;
+        Song stopped = song;
+        for (auto& c : stopped.channels) c.resize (4800);
+        play (p, stopped, 480, &head);
+        return waitUntilReady (p) && waitFor (p, [&] { return p.songKey() || p.isKeyUnclear(); });
+    };
+    const bool heard = listen();
+    check (heard && p.songKey() == SongKey { 9, true } && voice->songKey() == p.songKey(), "the song is heard, and the vocal is told its key: %s", p.songKey() ? p.songKey()->text().c_str() : "none");
+    p.syncWithVocals();
+    check (! p.vocalHasChanged(), "right after listening nothing is out of date");
+
+    std::unique_ptr<juce::AudioProcessorEditor> window (p.createEditorAndMakeActive());
+    window->setSize (ui::MasterEditor::kBaseWidth, ui::MasterEditor::kBaseHeight);
+    auto& e = dynamic_cast<ui::MasterEditor&> (*window);
+    const std::function<juce::Button* (juce::Component&, const juce::String&)> find = [&] (juce::Component& parent, const juce::String& title) -> juce::Button*
+    {
+        for (auto* c : parent.getChildren())
+        {
+            if (auto* const b = dynamic_cast<juce::Button*> (c); b != nullptr && b->isVisible() && (b->getTitle() == title || b->getButtonText() == title)) return b;
+            if (auto* const inside = find (*c, title)) return inside;
+        }
+        return nullptr;
+    };
+    e.refresh (0.2);
+    check (find (e, "Vocal changed, listen again") == nullptr, "and the window says nothing");
+    auto* const louder = find (e, "Vocal louder");
+    auto* const quieter = find (e, "Vocal quieter");
+    check (louder != nullptr && quieter != nullptr, "louder and quieter are there");
+    if (louder != nullptr && quieter != nullptr) { louder->onClick(); louder->onClick(); quieter->onClick(); }
+    const float by = voice->takeNudge();
+    check (std::abs (by - 0.5f) < 1.0e-4f, "twice louder, once quieter: %+.1f dB for the vocal", by);
+
+    voice->voiceChanged();
+    p.syncWithVocals();
+    e.refresh (0.2);
+    savePicture (e, "master_link");
+    check (p.vocalHasChanged() && find (e, "Vocal changed, listen again") != nullptr, "the vocal changes: \"Vocal changed, listen again\"");
+
+    juce::MemoryBlock state;
+    p.getStateInformation (state);
+    {
+        MasterProcessor q;
+        q.setStateInformation (state.getData(), (int) state.getSize());
+        q.syncWithVocals();
+        check (q.vocalHasChanged() && q.songKey() == SongKey { 9, true }, "key and notice are saved with the project");
+    }
+    const bool again = listen();
+    p.syncWithVocals();
+    check (again && ! p.vocalHasChanged(), "after listening again the notice is gone");
+    p.getStateInformation (state);
+    {
+        MasterProcessor q;
+        q.setStateInformation (state.getData(), (int) state.getSize());
+        q.syncWithVocals();
+        Member late (Member::Kind::voice);
+        q.syncWithVocals();
+        check (! q.vocalHasChanged(), "vocals that arrive while a project opens are no change");
+        late.voiceChanged();
+        q.syncWithVocals();
+        check (q.vocalHasChanged(), "but what the user does then is");
+        p.syncWithVocals();
+        check (p.vocalHasChanged(), "a vocal that is added to a song that was heard is a change");
+    }
+    const bool during = listen ([&] (std::size_t at) { if (at == 480 * 600) voice->voiceChanged(); });
+    p.syncWithVocals();
+    check (during && p.vocalHasChanged(), "a change in the middle of the listening is noticed");
+
+    // A finished file has nothing to do with the vocal in this project.
+    const Folder folder;
+    p.openSong (writeWav (folder.path.getChildFile ("Mix.wav"), song));
+    const bool opened = waitUntilReady (p) && waitFor (p, [&] { return p.songKey().has_value(); });
+    voice->voiceChanged();
+    p.syncWithVocals();
+    check (opened && p.songKey() == SongKey { 9, true } && ! p.vocalHasChanged(), "an opened file has its key found too, and gives no notice");
+
+    // A settings change ends the background work. The key must still be found.
+    p.openSong (folder.path.getChildFile ("Mix.wav"));
+    waitFor (p, [&] { return p.phase() == Phase::working; });
+    p.chooseDestination ("ebu");
+    p.chooseStyle ("rock");
+    check (waitUntilReady (p) && waitFor (p, [&] { return p.songKey().has_value(); }), "the key is found although the settings changed meanwhile");
+
+    voice.reset();
+    p.syncWithVocals();
+    e.refresh (0.2);
+    check (p.vocals().count == 0 && find (e, "Vocal louder") == nullptr, "without a vocal the controls go away");
+    p.editorBeingDeleted (window.get());
+}
+
 TEST_GROUP ("m-styles")
 {
     // Every style lands on its target without being crushed, and none changes the loudness it was asked for.

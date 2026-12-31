@@ -25,7 +25,7 @@ Editor::Editor (PluginProcessor& p)
       gainKnob (p.parameter (p.modules().outputIndex(), OutputStage::gain), "Gain", colour::text, "Level after the whole chain."),
       ceilingKnob (p.parameter (p.modules().outputIndex(), OutputStage::ceiling), "Ceiling", colour::text,
                    "Nothing leaves the plugin above this level. A safety net, not a loudness tool."),
-      strip (p), simple (p)
+      strip (p), simple (p), tracks (p), syncPage (p), card (p)
 {
     setLookAndFeel (&look);
     addAndMakeVisible (content);
@@ -68,30 +68,66 @@ Editor::Editor (PluginProcessor& p)
     };
 
     simpleButton.setConnectedEdges (juce::Button::ConnectedOnRight);
-    advancedButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
-    for (auto* b : { &simpleButton, &advancedButton }) b->setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    advancedButton.setConnectedEdges (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+    tracksButton.setConnectedEdges (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+    syncButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    for (auto* b : { &simpleButton, &advancedButton, &tracksButton, &syncButton }) b->setColour (juce::TextButton::buttonOnColourId, colour::gold);
     simpleButton.setTooltip ("Pick a style and sing.");
     advancedButton.setTooltip ("Every module with all its controls.");
     simpleButton.onClick   = [this] { showAdvanced (false); };
     advancedButton.onClick = [this] { showAdvanced (true); };
-    autoLevel.setColour (juce::TextButton::buttonOnColourId, colour::gold);
-    autoLevel.setTooltip ("Press, then sing or play your loudest part. The trim is set for you.");
-    autoLevel.onClick = [this] { startAutoLevel(); };
+    tracksButton.setTooltip ("Input volume and effects for up to eight tracks, and Easy Mix.");
+    tracksButton.onClick = [this] { showTracks(); };
+    syncButton.setTooltip ("Puts doubles and ad-libs in time with the lead.");
+    syncButton.onClick = [this] { showSync(); };
+    chooseButton.setTooltip ("Which tracks of the song come into the plugin, and which of them are main voices.");
+    chooseButton.onClick = [this] { tracks.showChooser(); };
+    voiceButton.setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    voiceButton.setTooltip ("Press, then sing or play the vocal for ten seconds. Sets the level and fits the chain to this voice and this microphone.");
+    voiceButton.onClick = [this] { startVoiceCheck(); };
+    card.onHeightChanged = [this] { placeCard(); };
+    simple.onChooseBeat = [this] { chooseBeat(); };
+
+    undoButton.setTitle ("Undo last change");
+    redoButton.setTitle ("Redo change");
+    undoButton.onClick = [this] { processor.undo(); showHistory(); strip.syncWithEngine(); simple.refresh(); };
+    redoButton.onClick = [this] { processor.redo(); showHistory(); strip.syncWithEngine(); simple.refresh(); };
+    undoButton.setConnectedEdges (juce::Button::ConnectedOnRight);
+    redoButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    for (auto* b : { &sideA, &sideB })
+    {
+        b->setColour (juce::TextButton::buttonOnColourId, colour::text);
+        b->setTooltip ("Two sounds to choose from. B starts as a copy of A.");
+        b->onClick = [this, b] { if ((processor.side() == 0) != (b == &sideA)) processor.switchSide(); showHistory(); strip.syncWithEngine(); simple.refresh(); };
+    }
+    sideA.setConnectedEdges (juce::Button::ConnectedOnRight);
+    sideB.setConnectedEdges (juce::Button::ConnectedOnLeft | juce::Button::ConnectedOnRight);
+    copySide.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    copySide.setTitle ("Copy to the other side");
+    copySide.setTooltip ("Copies this sound to the other letter.");
+    copySide.onClick = [this] { processor.copySide(); };
+    compareButton.setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    compareButton.setTooltip ("Hear the voice without the plugin, just as loud. So you judge the sound and not the volume. Never goes into an export.");
+    compareButton.onClick = [this] { processor.setComparing (! processor.isComparing()); showHistory(); };
 
     for (juce::Component* c : std::initializer_list<juce::Component*> { &liveButton, &mixButton, &bypassButton, &latencyLabel, &inputLevel,
                                                                         &outputLevel, &trimKnob, &gainKnob, &ceilingKnob, &strip,
-                                                                        &simple, &simpleButton, &advancedButton, &autoLevel })
+                                                                        &simple, &simpleButton, &advancedButton, &tracksButton, &chooseButton, &voiceButton, &tracks, &syncButton, &syncPage,
+                                                                        &undoButton, &redoButton, &sideA, &sideB, &copySide, &compareButton })
         content.addAndMakeVisible (c);
+    content.addChildComponent (card);
+    content.addChildComponent (dropHint);
 
     content.setSize (kBaseWidth, kBaseHeight);
     layOutContent();
     showMode();
+    showHistory();
 
     const auto order = processor.chainOrder();
     const int remembered = processor.selectedSlot;
     const bool stillThere = processor.routing().laneOf (remembered) != -2 && processor.modules()[remembered].info().movable;
     selectSlot (stillThere ? remembered : order.empty() ? -1 : order.front());
-    showAdvanced (processor.advancedView);
+    showView();
 
     // Remembered size, or one that fits comfortably on this screen.
     float scale = processor.interfaceScale;
@@ -115,6 +151,7 @@ Editor::Editor (PluginProcessor& p)
 
 Editor::~Editor()
 {
+    processor.setComparing (false); // Nobody could switch it off again.
     processor.chainChanges.removeChangeListener (this);
     hostedWindows.clear();
     presetBar.reset();
@@ -163,9 +200,42 @@ void Editor::placePanel()
 void Editor::showAdvanced (bool advanced)
 {
     processor.advancedView = advanced;
-    simpleButton.setToggleState (! advanced, juce::dontSendNotification);
+    processor.tracksView = false;
+    processor.syncView = false;
+    showView();
+}
+
+void Editor::showTracks()
+{
+    processor.advancedView = false;
+    processor.tracksView = true;
+    processor.syncView = false;
+    showView();
+}
+
+void Editor::showSync()
+{
+    processor.advancedView = false;
+    processor.tracksView = false;
+    processor.syncView = true;
+    showView();
+}
+
+void Editor::showView()
+{
+    const bool advanced = processor.advancedView, mixing = processor.tracksView && ! advanced, syncing = processor.syncView && ! advanced && ! mixing;
+    simpleButton.setToggleState (! advanced && ! mixing && ! syncing, juce::dontSendNotification);
     advancedButton.setToggleState (advanced, juce::dontSendNotification);
-    simple.setVisible (! advanced);
+    tracksButton.setToggleState (mixing, juce::dontSendNotification);
+    syncButton.setToggleState (syncing, juce::dontSendNotification);
+    simple.setVisible (! advanced && ! mixing && ! syncing);
+    syncPage.setVisible (syncing);
+    if (syncing) syncPage.refresh();
+    tracks.setVisible (mixing);
+    chooseButton.setVisible (mixing);
+    latencyLabel.setVisible (! mixing);
+    if (mixing) card.setVisible (false);
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &inputLevel, &trimKnob, &voiceButton }) c->setVisible (! mixing); // Every strip has its own.
     strip.setVisible (advanced);
     if (panel != nullptr) panel->setVisible (advanced);
     if (presetBar != nullptr) presetBar->setVisible (advanced);
@@ -244,39 +314,73 @@ void Editor::closeStaleWindows()
     std::erase_if (hostedWindows, [this] (const auto& w) { return processor.hosted (w.first).get() != w.second->plugin(); });
 }
 
-// -------------------------------------------------------------- Auto Level
+// ------------------------------------------------------------- Voice Check
 
-void Editor::startAutoLevel()
+void Editor::startVoiceCheck()
 {
-    if (listening >= 0.0) { listening = -1.0; autoLevel.setToggleState (false, juce::dontSendNotification); autoLevel.setButtonText ("Auto Level"); return; }
-    heardPeaks.clear();
-    listening = 0.0;
-    messageLeft = 0.0;
-    autoLevel.setToggleState (true, juce::dontSendNotification);
-    autoLevel.setButtonText ("Sing now");
+    auto& check = processor.voiceCheck();
+    if (check.now() == VoiceCheck::State::listening) { if (check.canFinish()) check.finish(); else check.cancel(); }
+    else if (! check.isBusy() && (card.isVisible() || ! processor.voiceProfile().checked)) check.start();
+    card.setVisible (check.isBusy() || check.now() != VoiceCheck::State::idle || processor.voiceProfile().checked);
+    card.refresh();
+    placeCard();
+    card.toFront (false);
 }
 
-void Editor::listenForLevel (float peakDb)
+/// Beside its button, over the page.
+void Editor::placeCard()
 {
-    const float untrimmed = peakDb - processor.parameter (processor.modules().inputIndex(), InputStage::trim).natural();
-    if (listening >= 0.0 && untrimmed > -55.0f && heardPeaks.size() < kLevelSteps) heardPeaks.push_back (untrimmed);
+    const int height = card.neededHeight();
+    card.setBounds (kSideColumn + 8, voiceButton.getBottom() + 60 - height, 500, height);
 }
 
-void Editor::finishAutoLevel()
+void Editor::showHistory()
 {
-    listening = -1.0;
-    messageLeft = 2.5;
-    autoLevel.setToggleState (false, juce::dontSendNotification);
-    if (heardPeaks.size() < 100) { autoLevel.setButtonText ("No voice heard"); return; }
+    const auto state = processor.undoLabel() + "|" + processor.redoLabel() + "|" + juce::String ((int) processor.canUndo()) + juce::String ((int) processor.canRedo())
+                     + juce::String (processor.side()) + juce::String ((int) processor.isComparing());
+    if (state == shownHistory) return;
+    shownHistory = state;
+    undoButton.setEnabled (processor.canUndo());
+    redoButton.setEnabled (processor.canRedo());
+    undoButton.setTooltip (processor.canUndo() ? "Undo: " + processor.undoLabel() : juce::String ("Nothing to undo."));
+    redoButton.setTooltip (processor.canRedo() ? "Redo: " + processor.redoLabel() : juce::String ("Nothing to redo."));
+    sideA.setToggleState (processor.side() == 0, juce::dontSendNotification);
+    sideB.setToggleState (processor.side() == 1, juce::dontSendNotification);
+    compareButton.setToggleState (processor.isComparing(), juce::dontSendNotification);
+}
 
-    // The loudest words, without a single pop deciding everything.
-    const auto at = heardPeaks.begin() + (std::ptrdiff_t) (0.98 * (double) (heardPeaks.size() - 1));
-    std::nth_element (heardPeaks.begin(), at, heardPeaks.end());
-    auto& trim = processor.parameter (processor.modules().inputIndex(), InputStage::trim);
-    trim.beginChangeGesture();
-    trim.setNatural (trim.spec().clamp (kLevelTargetDb - *at));
-    trim.endChangeGesture();
-    autoLevel.setButtonText ("Level set");
+// -------------------------------------------------------- Key from the beat
+
+namespace { const juce::String kSongFiles = "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg"; }
+
+bool Editor::isInterestedInFileDrag (const juce::StringArray& files)
+{
+    return files.size() == 1 && juce::WildcardFileFilter (kSongFiles, {}, {}).isFileSuitable (juce::File (files[0]));
+}
+
+void Editor::filesDropped (const juce::StringArray& files, int, int)
+{
+    dropHint.setVisible (false);
+    if (files.size() == 1) processor.openBeat (juce::File (files[0]));
+}
+
+void Editor::chooseBeat()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Choose the beat of the song", juce::File(), kSongFiles);
+    using Flags = juce::FileBrowserComponent;
+    chooser->launchAsync (Flags::openMode | Flags::canSelectFiles, [safe = juce::Component::SafePointer<Editor> (this)] (const juce::FileChooser& c)
+    {
+        if (safe != nullptr && c.getResult() != juce::File()) safe->processor.openBeat (c.getResult());
+    });
+}
+
+void Editor::DropHint::paint (juce::Graphics& g)
+{
+    g.fillAll (colour::background.withAlpha (0.86f));
+    g.setColour (colour::gold);
+    g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (18.0f), 16.0f, 3.0f);
+    g.setFont (font (30.0f, true));
+    g.drawText ("Drop the beat to find the key of the song", getLocalBounds(), juce::Justification::centred);
 }
 
 void Editor::showMode()
@@ -315,7 +419,6 @@ void Editor::refresh (double frameSeconds)
         reader.advance (modules[i].track, frameSeconds, [&] (const MeterTrack::Step& step)
         {
             if (i == selected && panel != nullptr) panel->push (step);
-            if (i == modules.inputIndex()) listenForLevel (gainToDb (step.detector));
         });
         strip.update (i, reader.now().reductionDb, frameSeconds);
     }
@@ -325,16 +428,18 @@ void Editor::refresh (double frameSeconds)
         sinceSlowChecks = 0.0;
         if (presetBar != nullptr && presetBar->isVisible()) presetBar->update();
         if (simple.isVisible()) simple.refresh();
+        if (syncPage.isVisible()) syncPage.refresh();
         closeStaleWindows();
+        showHistory();
+        if (card.isVisible()) card.refresh();
+        const auto checking = processor.voiceCheck().now();
+        voiceButton.setToggleState (checking == VoiceCheck::State::listening && card.isVisible(), juce::dontSendNotification);
+        const auto key = processor.masterKey();
+        const auto now = ! processor.isLinked() ? juce::String() : key ? "Connected, key " + juce::String (key->text()) : juce::String ("Master Lab connected");
+        if (now != connected) { connected = now; content.repaint (0, 0, 228, kTopBar); }
     }
 
-    if (listening >= 0.0)
-    {
-        listening += frameSeconds;
-        if (heardPeaks.size() >= kLevelSteps || listening > kLevelPatience) finishAutoLevel();
-        else if (! heardPeaks.empty()) autoLevel.setButtonText ("Sing... " + juce::String (1 + (int) (kLevelSteps - 1 - heardPeaks.size()) / 100));
-    }
-    else if (messageLeft > 0.0 && (messageLeft -= frameSeconds) <= 0.0) autoLevel.setButtonText ("Auto Level");
+    tracks.refresh (frameSeconds);
 
     const int latency = processor.getLatencySamples();
     const double rate = processor.getSampleRate();
@@ -359,21 +464,30 @@ void Editor::resized()
 void Editor::layOutContent()
 {
     auto top = juce::Rectangle<int> (kBaseWidth, kTopBar);
-    bypassButton.setBounds (top.removeFromRight (kSideColumn + kMargin).withSizeKeepingCentre (88, 30));
-    auto middle = top.withTrimmedLeft (300);
-    simpleButton.setBounds (middle.removeFromLeft (92).withSizeKeepingCentre (92, 30));
-    advancedButton.setBounds (middle.removeFromLeft (92).withSizeKeepingCentre (92, 30));
-    middle.removeFromLeft (60);
-    liveButton.setBounds (middle.removeFromLeft (70).withSizeKeepingCentre (70, 30));
-    mixButton.setBounds (middle.removeFromLeft (70).withSizeKeepingCentre (70, 30));
-    latencyLabel.setBounds (middle.removeFromLeft (180).withTrimmedLeft (12));
+    dropHint.setBounds (0, 0, kBaseWidth, kBaseHeight);
+    top.removeFromRight (kMargin);
+    const auto put = [&top] (juce::Component& c, int width) { c.setBounds (top.removeFromLeft (width).withSizeKeepingCentre (width, 30)); };
+    bypassButton.setBounds (top.removeFromRight (72).withSizeKeepingCentre (72, 30));
+    top.removeFromRight (6);
+    compareButton.setBounds (top.removeFromRight (78).withSizeKeepingCentre (78, 30));
+    top.removeFromLeft (228);
+    for (auto* b : { &simpleButton, &advancedButton, &tracksButton, &syncButton }) put (*b, b == &advancedButton ? 76 : 58);
+    top.removeFromLeft (12);
+    for (auto* b : { &undoButton, &redoButton }) put (*b, 36);
+    top.removeFromLeft (10);
+    for (auto* b : { &sideA, &sideB }) put (*b, 32);
+    put (copySide, 46);
+    top.removeFromLeft (12);
+    for (auto* b : { &liveButton, &mixButton }) put (*b, 48);
+    latencyLabel.setBounds (top.withTrimmedLeft (4).withTrimmedRight (4));
+    chooseButton.setBounds (top.withSizeKeepingCentre (top.getWidth() - 10, 30));
 
     auto body = juce::Rectangle<int> (kBaseWidth, kBaseHeight).withTrimmedTop (kTopBar).withTrimmedBottom (kMargin);
     auto left = body.removeFromLeft (kSideColumn), right = body.removeFromRight (kSideColumn);
 
     left.removeFromTop (28);
     trimKnob.setBounds (left.removeFromBottom (112).reduced (8, 0));
-    autoLevel.setBounds (left.removeFromBottom (40).withSizeKeepingCentre (kSideColumn - 14, 28));
+    voiceButton.setBounds (left.removeFromBottom (40).withSizeKeepingCentre (kSideColumn - 10, 28));
     inputLevel.setBounds (left);
 
     right.removeFromTop (28);
@@ -382,24 +496,25 @@ void Editor::layOutContent()
     outputLevel.setBounds (right.withTrimmedBottom (8));
 
     simple.setBounds (body.withTrimmedTop (8));
+    syncPage.setBounds (simple.getBounds());
+    tracks.setBounds (juce::Rectangle<int>::leftTopRightBottom (10, kTopBar + 8, body.getRight(), body.getBottom()));
     placePanel();
+    placeCard();
 }
 
 void Editor::paintContent (juce::Graphics& g)
 {
     drawMark (g, juce::Rectangle<float> (18.0f, 13.0f, 28.0f, 28.0f), colour::signature);
-    g.setColour (colour::text);
-    g.setFont (font (22.0f, true).withExtraKerningFactor (0.04f));
-    g.drawText ("BG VOCAL LAB", 58, 0, 260, kTopBar, juce::Justification::centredLeft);
+    drawName (g, "BG VOCAL LAB", connected, kTopBar);
 
     g.setFont (font (14.0f, true));
     g.setColour (colour::textDim);
-    g.drawText ("INPUT", 0, kTopBar, kSideColumn, 28, juce::Justification::centred);
+    if (! tracks.isVisible()) g.drawText ("INPUT", 0, kTopBar, kSideColumn, 28, juce::Justification::centred);
     g.drawText ("OUTPUT", kBaseWidth - kSideColumn, kTopBar, kSideColumn, 28, juce::Justification::centred);
     if (! processor.advancedView) return;
 
     const auto frame = panelFrame().toFloat();
-    drawFaceplate (g, frame, 8.0f, selected >= 0 ? colour::forModule (processor.modules()[selected].info().type) : colour::text, panel != nullptr);
+    drawFaceplate (g, frame, 8.0f, selected >= 0 ? colour::forModule (processor.modules()[selected].info().type) : colour::text);
     if (panel == nullptr)
     {
         g.setColour (colour::textDim);

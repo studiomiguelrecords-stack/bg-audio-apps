@@ -9,12 +9,12 @@ namespace bgvl::ui
 
 namespace colour
 {
-    inline const juce::Colour background { 0xff131216 };
-    inline const juce::Colour panel      { 0xff1d1b21 };
-    inline const juce::Colour raised     { 0xff2a272f };
-    inline const juce::Colour line       { 0xff45404c };
-    inline const juce::Colour text       { 0xfff5f0e6 };
-    inline const juce::Colour textDim    { 0xffb3acb4 };
+    inline const juce::Colour background { 0xff0d0e13 };
+    inline const juce::Colour panel      { 0xff171a22 };
+    inline const juce::Colour raised     { 0xff222631 };
+    inline const juce::Colour line       { 0xff3a4152 };
+    inline const juce::Colour text       { 0xfff3f4f8 };
+    inline const juce::Colour textDim    { 0xffa3abbb };
     inline const juce::Colour gold       { 0xffffc94d };
     inline const juce::Colour signature  { 0xffff5d52 };
     inline const juce::Colour warning    { 0xffffb84d };
@@ -29,23 +29,18 @@ juce::String noteName (float midiNote);
 
 juce::Font font (float height, bool strong = false);
 
-/// Fine horizontal grain for the metal, drawn once and tiled.
-///
-/// Must not be a static: an image that lives until the DLL unloads takes the
-/// graphics driver down with it, and the host hangs.
-struct BrushedGrain
-{
-    BrushedGrain();
-    juce::Image image;
-};
-
-/// Dark brushed metal with a lit upper edge. `tint` colours it slightly.
-void drawFaceplate (juce::Graphics& g, juce::Rectangle<float> area, float corner, juce::Colour tint, bool screws);
+/// A flat card with a soft edge. `tint` colours it slightly.
+void drawFaceplate (juce::Graphics& g, juce::Rectangle<float> area, float corner, juce::Colour tint);
 
 /// A recessed glass window, for graphs and meters.
 void drawGlassEdge (juce::Graphics& g, juce::Rectangle<float> area, float corner);
 
 /// The woven diamond used as the plugin's mark.
+/// Name of the plugin in the top bar. Below it, if there is something to say, what it is connected to.
+void drawName (juce::Graphics& g, const juce::String& name, const juce::String& connected, int height);
+
+void drawStar (juce::Graphics& g, juce::Rectangle<float> area, float radius, juce::Colour c, bool filled);
+
 void drawMark (juce::Graphics& g, juce::Rectangle<float> area, juce::Colour c);
 
 class Look final : public juce::LookAndFeel_V4
@@ -84,7 +79,6 @@ private:
         }
     };
     SelectWholeValue selectWholeValue;
-    juce::SharedResourcePointer<BrushedGrain> grain; // Kept while any window is open.
 };
 
 } // namespace bgvl::ui

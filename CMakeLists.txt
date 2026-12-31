@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(BGVocalLab VERSION 0.2.0 LANGUAGES C CXX)
+project(BGVocalLab VERSION 0.4.0 LANGUAGES C CXX)
 
 option(BGVL_BUILD_PLUGIN "Build the VST3 plugin and the standalone app (needs JUCE)" ON)
 option(BGVL_BUILD_TESTS  "Build the automated tests" ON)
@@ -36,7 +36,13 @@ add_library(bgvl_engine STATIC
     Source/Modules/Saturator.cpp
     Source/Modules/SmoothCompressor.cpp
     Source/Modules/Tune.cpp
-    Source/Modules/Stages.cpp)
+    Source/Modules/Stages.cpp
+    Source/Sync/Align.cpp
+    Source/Tracks/ChainReader.cpp
+    Source/Tracks/EasyMix.cpp
+    Source/Tracks/TrackMixer.cpp
+    Source/Voice/VoiceAnalysis.cpp
+    Source/Voice/VoiceFit.cpp)
 
 target_include_directories(bgvl_engine PUBLIC Source)
 
@@ -49,6 +55,7 @@ endif()
 # --- The mastering plugin's own processing, on top of the shared modules.
 add_library(bgvl_master_engine STATIC
     Source/Master/Chain.cpp
+    Source/Master/KeyFinder.cpp
     Source/Master/Limiter.cpp
     Source/Master/Loudness.cpp
     Source/Master/Match.cpp

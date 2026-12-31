@@ -64,6 +64,7 @@ void Engine::prepare (double sampleRate)
     const int longest = pool.maxTotalLatency() + ExternalProcessor::kMaxLatency + kMaxSegment;
     dryLine.prepare (longest);
     mainAlignment.prepare (longest);
+    besideLine.prepare (longest);
     for (auto& lane : lanes)
     {
         lane.alignment.prepare (longest);
@@ -71,6 +72,8 @@ void Engine::prepare (double sampleRate)
     }
     mainLevel.prepare (sampleRate);
     outputMeter.prepare (sampleRate);
+    match.prepare (sampleRate);
+    dryGain.prepare (sampleRate);
 
     laneFade.prepare (sampleRate, 0.006);
     wetFade.prepare (sampleRate, 0.010);
@@ -127,9 +130,10 @@ void Engine::updateSolo() noexcept
     for (auto& lane : lanes) lane.strip->setSilenced (anySolo && ! lane.strip->isSoloed());
 }
 
-void Engine::process (float* const* channels, int numChannels, int numSamples) noexcept
+void Engine::process (float* const* channels, int numChannels, int numSamples, const Side* sideAudio) noexcept
 {
     const ScopedFlushDenormals flushDenormals;
+    side = sideAudio;
     numChannels = std::min (numChannels, kMaxChannels);
     if (numChannels <= 0 || numSamples <= 0) return;
 
@@ -148,7 +152,7 @@ void Engine::process (float* const* channels, int numChannels, int numSamples) n
                 std::array<float*, kMaxChannels> pointers {};
                 for (int ch = 0; ch < numChannels; ++ch) pointers[static_cast<std::size_t> (ch)] = channels[ch] + done;
                 const int length = std::min (numSamples - done, kMaxSegment);
-                runSegment (pointers, numChannels, length);
+                runSegment (pointers, numChannels, length, done);
                 done += length;
                 controlPhase = (controlPhase + length) % kControlInterval;
                 continue;
@@ -163,7 +167,7 @@ void Engine::process (float* const* channels, int numChannels, int numSamples) n
             block.channels[static_cast<std::size_t> (ch)] = channels[ch] + done;
 
         if (block.controlTick) beginControlPeriod();
-        runChunk (block);
+        runChunk (block, done);
 
         done += block.numSamples;
         controlPhase = (controlPhase + block.numSamples) % kControlInterval;
@@ -180,12 +184,15 @@ void Engine::beginFresh() noexcept
 
     resetChain();
     dryLine.reset();
+    besideLine.reset();
     if (timing.mainDelay > 0) mainAlignment.reset();
     for (std::size_t i = 0; i < lanes.size(); ++i)
         if (timing.laneDelay[i] > 0) lanes[i].alignment.reset();
     previousLatency = latency;
     laneFade.snapTo (true);
-    chainRunning = bypass.load (std::memory_order_relaxed) < 0.5f;
+    chainRunning = ! wantsRaw();
+    dryTarget = 1.0f;
+    dryGain.snapTo (1.0f);
     wetFade.snapTo (chainRunning);
     dryTapFade.snapTo (true);
     settleLeft = warmUpLeft = 0;
@@ -216,7 +223,17 @@ void Engine::beginControlPeriod() noexcept
     laneFade.setTarget (steady);
     for (int i = 0; i < pool.size(); ++i) pool[i].setFeed (steady);
 
-    const bool wantWet = bypass.load (std::memory_order_relaxed) < 0.5f;
+    // The bypass is exact. Only the comparison is brought to the same loudness, and
+    // the raw sound keeps its level until it has faded out.
+    if (bypass.load (std::memory_order_relaxed) >= 0.5f) dryTarget = 1.0f;
+    else if (compare.load (std::memory_order_relaxed)) dryTarget = match.gain();
+    if (wetFade.isFullyIn())
+    {
+        dryGain.snapTo (dryTarget);
+        matchGain.store (match.gain(), std::memory_order_relaxed);
+    }
+
+    const bool wantWet = ! wantsRaw();
     if (wantWet && ! chainRunning)
     {
         resetChain();
@@ -270,14 +287,14 @@ void Engine::adoptNextPlan() noexcept
     controlPhase = 0; // Already there, unless hosted plugins made the previous run end between two ticks.
 }
 
-void Engine::runSegment (const std::array<float*, kMaxChannels>& channels, int numChannels, int numSamples) noexcept
+void Engine::runSegment (const std::array<float*, kMaxChannels>& channels, int numChannels, int numSamples, int offset) noexcept
 {
     const auto chunks = [&] (auto&& work) { forEachChunk (channels, numChannels, numSamples, controlPhase, work); };
 
-    chunks ([this] (AudioBlock& block, int)
+    chunks ([&] (AudioBlock& block, int left)
     {
         if (! isAllFinite (block)) silenceBadSamples (block);
-        dryLine.write (block);
+        writeSide (block, offset + numSamples - left - block.numSamples);
     });
 
     runPlan (channels, numChannels, numSamples);
@@ -286,17 +303,17 @@ void Engine::runSegment (const std::array<float*, kMaxChannels>& channels, int n
     chunks ([this] (AudioBlock& block, int writtenSince)
     {
         recoverIfBroken (block);
-        if (wetFade.isFullyIn()) dryTapFade.snapTo (true);
+        if (wetFade.isFullyIn()) { dryTapFade.snapTo (true); match.hearFinished (block); }
         else                     mixWithDry (block, writtenSince);
         outputMeter.measure (block);
     });
 }
 
-void Engine::runChunk (AudioBlock& block) noexcept
+void Engine::runChunk (AudioBlock& block, int offset) noexcept
 {
     if (! isAllFinite (block)) silenceBadSamples (block);
 
-    dryLine.write (block);
+    writeSide (block, offset);
 
     if (current != nullptr && chainRunning)
     {
@@ -306,7 +323,7 @@ void Engine::runChunk (AudioBlock& block) noexcept
         warmUpLeft = std::max (0, warmUpLeft - block.numSamples);
     }
 
-    if (wetFade.isFullyIn()) dryTapFade.snapTo (true); // The dry path is not audible.
+    if (wetFade.isFullyIn()) { dryTapFade.snapTo (true); match.hearFinished (block); } // The dry path is not audible.
     else                     mixWithDry (block);
 
     outputMeter.measure (block);
@@ -355,10 +372,45 @@ void Engine::runPlan (const std::array<float*, kMaxChannels>& channels, int numC
                 break;
 
             case PlanOp::Kind::laneFade:
+                if (besideActive) forEachChunk (audio, numChannels, numSamples, controlPhase, [this] (AudioBlock& block, int writtenSince) { addBeside (block, writtenSince); });
                 chunks ([this] (AudioBlock& block) { applyLaneFade (block); });
                 break;
         }
     }
+}
+
+/// Keeps the history of the untouched signal and of everything that goes around the chain.
+void Engine::writeSide (const AudioBlock& block, int offset) noexcept
+{
+    if (side == nullptr)
+    {
+        dryLine.write (block);
+        if (wetFade.isFullyIn()) match.hearRaw (block);
+        besideActive = false;
+        return;
+    }
+    AudioBlock around = block;
+    const auto pick = [&] (const std::array<const float*, kMaxChannels>& source)
+    {
+        // The delay lines only read from the block they are given.
+        for (int ch = 0; ch < block.numChannels; ++ch) around.channels[static_cast<std::size_t> (ch)] = const_cast<float*> (source[static_cast<std::size_t> (ch)]) + offset;
+    };
+    pick (side->dry);
+    dryLine.write (around);
+    if (wetFade.isFullyIn()) match.hearRaw (around);
+    if (! besideActive) besideLine.reset();
+    besideActive = true;
+    pick (side->beside);
+    besideLine.write (around);
+}
+
+void Engine::addBeside (AudioBlock& block, int writtenSince) noexcept
+{
+    std::array<std::array<float, kControlInterval>, kMaxChannels> late;
+    besideLine.read ({ late[0].data(), late[1].data() }, block.numChannels, block.numSamples, timing.total + writtenSince);
+    for (int ch = 0; ch < block.numChannels; ++ch)
+        for (int i = 0; i < block.numSamples; ++i)
+            block.channels[static_cast<std::size_t> (ch)][i] += late[static_cast<std::size_t> (ch)][static_cast<std::size_t> (i)];
 }
 
 void Engine::alignMain (AudioBlock& block) noexcept
@@ -420,6 +472,14 @@ void Engine::mixWithDry (AudioBlock& block, int writtenSince) noexcept
             }
         }
     }
+
+    if (block.controlTick) dryGain.tick (dryTarget);
+    if (dryGain.isMoving() || dryGain.current() != 1.0f)
+        for (int i = 0; i < block.numSamples; ++i)
+        {
+            const float g = dryGain.next();
+            for (int ch = 0; ch < block.numChannels; ++ch) dry[static_cast<std::size_t> (ch)][static_cast<std::size_t> (i)] *= g;
+        }
 
     if (wetFade.isFullyOut())
     {

@@ -18,9 +18,11 @@ juce_add_plugin(BGMasterLab
     COPY_PLUGIN_AFTER_BUILD  FALSE)
 
 target_sources(BGMasterLab PRIVATE
+    Source/Link/Link.cpp
     Source/Master/MasterEditor.cpp
     Source/Master/MasterPresets.cpp
     Source/Master/MasterProcessor.cpp
+    Source/Master/SongFile.cpp
     Source/Plugin/SlotParameter.cpp
     Source/UI/Controls.cpp
     Source/UI/Theme.cpp)
@@ -43,6 +45,6 @@ target_link_libraries(BGMasterLab
 
 if(MSVC)
     set_source_files_properties(
-        Source/Master/MasterEditor.cpp Source/Master/MasterPresets.cpp Source/Master/MasterProcessor.cpp
+        Source/Link/Link.cpp Source/Master/MasterEditor.cpp Source/Master/MasterPresets.cpp Source/Master/MasterProcessor.cpp
         PROPERTIES COMPILE_OPTIONS "/W4;/utf-8;/permissive-")
 endif()

@@ -20,11 +20,20 @@ juce_add_plugin(BGVocalLab
     COPY_PLUGIN_AFTER_BUILD  FALSE)
 
 target_sources(BGVocalLab PRIVATE
+    Source/Link/Link.cpp
+    Source/Master/KeyFinder.cpp
+    Source/Master/SongFile.cpp
+    Source/Plugin/BeatKey.cpp
+    Source/Plugin/History.cpp
     Source/Plugin/HostedPlugin.cpp
+    Source/Plugin/HostTracks.cpp
+    Source/Plugin/MixAll.cpp
     Source/Plugin/PluginProcessor.cpp
     Source/Plugin/Presets.cpp
     Source/Plugin/Session.cpp
     Source/Plugin/SlotParameter.cpp
+    Source/Plugin/VocalSync.cpp
+    Source/Plugin/VoiceCheck.cpp
     Source/UI/ChainStrip.cpp
     Source/UI/Controls.cpp
     Source/UI/Editor.cpp
@@ -34,7 +43,10 @@ target_sources(BGVocalLab PRIVATE
     Source/UI/PluginPicker.cpp
     Source/UI/PresetMenu.cpp
     Source/UI/SimpleView.cpp
-    Source/UI/Theme.cpp)
+    Source/UI/SyncView.cpp
+    Source/UI/Theme.cpp
+    Source/UI/TracksView.cpp
+    Source/UI/VoiceCard.cpp)
 
 target_compile_definitions(BGVocalLab PUBLIC
     JUCE_WEB_BROWSER=0

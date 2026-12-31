@@ -11,6 +11,9 @@ namespace
     constexpr int kSongHeight = 128, kWhereHeight = 206;
     const juce::Colour good { 0xffa9dc6c };
 
+    constexpr float kVocalStep = 0.5f; // dB
+    const juce::Rectangle<int> kVocalLabel { 524, 0, 66, kTop }, kVocalGain { 624, 0, 66, kTop };
+
     juce::Rectangle<int> songPlate()   { return { kMargin, kTop, kLeftWidth, kSongHeight }; }
     juce::Rectangle<int> wherePlate()  { return { kMargin, kTop + kSongHeight + kGap, kLeftWidth, kWhereHeight }; }
     juce::Rectangle<int> stylePlate()  { return { kMargin, wherePlate().getBottom() + kGap, kLeftWidth, MasterEditor::kBaseHeight - kMargin - wherePlate().getBottom() - kGap }; }
@@ -31,7 +34,7 @@ namespace
         return juce::String (s / 60) + ":" + juce::String (s % 60).paddedLeft ('0', 2);
     }
 
-    void drawStep (juce::Graphics& g, juce::Rectangle<int> plate, int number, const juce::String& title)
+    void drawStep (juce::Graphics& g, juce::Rectangle<int> plate, int number, const juce::String& title, int width = 500)
     {
         const auto circle = juce::Rectangle<float> (22.0f, 22.0f).withPosition ((float) plate.getX() + 14.0f, (float) plate.getY() + 9.0f);
         g.setColour (colour::gold);
@@ -41,7 +44,7 @@ namespace
         g.drawText (juce::String (number), circle, juce::Justification::centred);
         g.setColour (colour::text);
         g.setFont (font (16.0f, true));
-        g.drawText (title, plate.getX() + 46, plate.getY() + 8, 500, 24, juce::Justification::centredLeft);
+        g.drawText (title, plate.getX() + 46, plate.getY() + 8, width, 24, juce::Justification::centredLeft);
     }
 }
 
@@ -512,7 +515,7 @@ void StagePlate::refresh (float reductionDb, double frameSeconds)
 
 void StagePlate::paint (juce::Graphics& g)
 {
-    drawFaceplate (g, getLocalBounds().toFloat().reduced (1.0f), 8.0f, accent, false);
+    drawFaceplate (g, getLocalBounds().toFloat().reduced (1.0f), 8.0f, accent);
     g.setColour (accent);
     g.setFont (font (16.0f, true));
     g.drawText (juce::String (Chain::name (stage)).toUpperCase(), power != nullptr ? 40 : 14, 6, 120, 26, juce::Justification::centredLeft);
@@ -724,6 +727,17 @@ MasterEditor::MasterEditor (MasterProcessor& p)
     mainButton.setToggleState (true, juce::dontSendNotification);
     closeButton.setTooltip ("Forgets the song. The settings stay.");
     closeButton.onClick = [this] { processor.closeSong(); refresh (0.0); };
+    quieter.setTitle ("Vocal quieter");
+    louder.setTitle ("Vocal louder");
+    quieter.setTooltip ("Turns the vocal down by half a decibel: the output gain of BG Vocal Lab. With several, all of them.");
+    louder.setTooltip ("Turns the vocal up by half a decibel: the output gain of BG Vocal Lab. With several, all of them.");
+    quieter.onClick = [this] { processor.nudgeVocals (-kVocalStep); };
+    louder.onClick  = [this] { processor.nudgeVocals (kVocalStep); };
+    vocalChanged.setTooltip ("The master was set for the song as it was before. Press here, then play the song again.");
+    vocalChanged.setColour (juce::TextButton::buttonOnColourId, colour::warning);
+    vocalChanged.setToggleState (true, juce::dontSendNotification);
+    vocalChanged.onClick = [this] { processor.startListening(); refresh (0.0); };
+    for (auto* b : { &quieter, &louder, &vocalChanged }) content.addChildComponent (b);
     dial.setTooltip ("How loud the last three seconds are, next to the target. Quiet parts may stay below it, loud ones may go over.");
 
     for (juce::Component* c : std::initializer_list<juce::Component*> { &simpleButton, &advancedButton, &bypassButton, &original, &restart, &mainButton, &secondButton, &closeButton, &songView, &resultView, &dial })
@@ -788,6 +802,10 @@ void MasterEditor::layOut()
     bypassButton.setBounds (top.removeFromRight (88).withSizeKeepingCentre (88, 30));
     simpleButton.setBounds (juce::Rectangle<int> (330, 0, 92, kTop).withSizeKeepingCentre (92, 30));
     advancedButton.setBounds (juce::Rectangle<int> (422, 0, 92, kTop).withSizeKeepingCentre (92, 30));
+
+    quieter.setBounds (juce::Rectangle<int> (596, 0, 28, kTop).withSizeKeepingCentre (28, 30));
+    louder.setBounds (juce::Rectangle<int> (690, 0, 28, kTop).withSizeKeepingCentre (28, 30));
+    vocalChanged.setBounds (juce::Rectangle<int> (732, 0, 230, kTop).withSizeKeepingCentre (230, 30));
 
     auto song = songPlate().reduced (14, 0).withTrimmedTop (36).withTrimmedBottom (12);
     auto side = song.removeFromRight (132).withTrimmedLeft (10);
@@ -880,6 +898,21 @@ void MasterEditor::updateButtons()
     closeButton.setVisible (processor.song() != nullptr && phase != Phase::saving);
 }
 
+void MasterEditor::refreshVocals()
+{
+    const auto v = processor.vocals();
+    const auto key = processor.songKey();
+    const auto phase = processor.phase();
+    const auto show = [this] (juce::String& shown, const juce::String& now, juce::Rectangle<int> area) { if (now != shown) { shown = now; content.repaint (area); } };
+    show (connected, v.count == 0 ? juce::String() : v.count == 1 ? juce::String ("Connected to 1 vocal") : "Connected to " + juce::String (v.count) + " vocals", { 0, 0, 300, kTop });
+    show (vocalLabel, v.count == 0 ? juce::String() : v.count == 1 ? juce::String ("Vocal") : juce::String (v.count) + " vocals", kVocalLabel);
+    show (vocalGain, v.count == 0 ? juce::String() : (v.gainDb > 0.04f ? "+" : "") + oneDecimal (v.gainDb) + " dB", kVocalGain);
+    show (shownKey, key ? "Key: " + juce::String (key->text()) : processor.isKeyUnclear() ? juce::String ("No clear key") : juce::String(), songPlate());
+    quieter.setVisible (v.count > 0);
+    louder.setVisible (v.count > 0);
+    vocalChanged.setVisible (processor.vocalHasChanged() && processor.wrapperType != juce::AudioProcessor::wrapperType_Standalone && (phase == Phase::ready || phase == Phase::empty));
+}
+
 void MasterEditor::browse()
 {
     chooser = std::make_unique<juce::FileChooser> ("Open your mix", processor.songFolder().isDirectory() ? processor.songFolder() : juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.m4a;*.wma");
@@ -932,6 +965,7 @@ void MasterEditor::refresh (double frameSeconds)
     if (original.getToggleState()) processor.updateOriginalGain();
     resultView.refresh();
     updateButtons();
+    refreshVocals();
     if (processor.advancedView) path.refresh();
     if (const bool usual = processor.isUsualPath(); usual != shownUsual) { shownUsual = usual; content.repaint (stylePlate()); }
     if (processor.songName() != shownName) { shownName = processor.songName(); content.repaint (songPlate()); }
@@ -953,17 +987,23 @@ void MasterEditor::resized()
 void MasterEditor::paintContent (juce::Graphics& g)
 {
     drawMark (g, juce::Rectangle<float> (18.0f, 13.0f, 28.0f, 28.0f), colour::gold);
+    drawName (g, "BG MASTER LAB", connected, kTop);
+    g.setFont (font (14.0f));
+    g.setColour (colour::textDim);
+    g.drawText (vocalLabel, kVocalLabel, juce::Justification::centredRight);
     g.setColour (colour::text);
-    g.setFont (font (22.0f, true).withExtraKerningFactor (0.04f));
-    g.drawText ("BG MASTER LAB", 58, 0, 260, kTop, juce::Justification::centredLeft);
+    g.drawText (vocalGain, kVocalGain, juce::Justification::centred);
 
-    drawFaceplate (g, songPlate().toFloat(), 8.0f, colour::gold, false);
-    drawStep (g, songPlate(), 1, processor.songName().isNotEmpty() ? processor.songName() : juce::String ("Your song"));
-    drawFaceplate (g, resultPlate().toFloat(), 8.0f, colour::gold, false);
+    drawFaceplate (g, songPlate().toFloat(), 8.0f, colour::gold);
+    drawStep (g, songPlate(), 1, processor.songName().isNotEmpty() ? processor.songName() : juce::String ("Your song"), shownKey.isEmpty() ? 500 : 430);
+    g.setColour (processor.songKey() ? colour::gold : colour::textDim);
+    g.setFont (font (15.0f, true));
+    g.drawText (shownKey, songPlate().removeFromTop (38).withTrimmedRight (120).removeFromRight (120), juce::Justification::centredRight);
+    drawFaceplate (g, resultPlate().toFloat(), 8.0f, colour::gold);
     if (processor.advancedView) return;
-    drawFaceplate (g, wherePlate().toFloat(), 8.0f, colour::gold, false);
+    drawFaceplate (g, wherePlate().toFloat(), 8.0f, colour::gold);
     drawStep (g, wherePlate(), 2, "Where is it going?");
-    drawFaceplate (g, stylePlate().toFloat(), 8.0f, colour::gold, false);
+    drawFaceplate (g, stylePlate().toFloat(), 8.0f, colour::gold);
     drawStep (g, stylePlate(), 3, "How should it sound?");
     if (! shownUsual)
     {
