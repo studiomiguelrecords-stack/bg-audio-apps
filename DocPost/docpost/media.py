@@ -33,14 +33,15 @@ class MissingMedia(MediaError):
 
 
 def find_tool(name: str) -> str:
-    """ffmpeg or ffprobe: DOCPOST_FFMPEG folder, PATH, or the YT-Grab folder."""
+    """ffmpeg, ffprobe or yt-dlp: DOCPOST_FFMPEG folder, PATH, or the YT-Grab folder."""
     exe = name + (".exe" if os.name == "nt" else "")
     for folder in (os.environ.get("DOCPOST_FFMPEG", ""), os.path.join(os.environ.get("LOCALAPPDATA", ""), "YT-Grab")):
         if folder and os.path.isfile(os.path.join(folder, exe)):
             return os.path.join(folder, exe)
     found = shutil.which(name)
     if not found:
-        raise MediaError(f"{name} was not found. Install it with: winget install Gyan.FFmpeg")
+        package = "yt-dlp.yt-dlp" if name == "yt-dlp" else "Gyan.FFmpeg"
+        raise MediaError(f"{name} was not found. Install it with: winget install {package}")
     return found
 
 

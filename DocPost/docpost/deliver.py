@@ -5,20 +5,24 @@ import csv
 import datetime
 import os
 import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
-from . import clean, mix, sync
+from . import clean, mix, places, sync
 from .dialogue import _gated
 from .media import MediaError, find_tool, run_tool
 from .render import mixdown
 
 SR = mix.SR
-MP4 = ("h264", "hevc", "av1", "mpeg4")
+MP4 = ("h264", "hevc", "av1", "mpeg4", "vp9")
+MKV = ("vp8", "theora", "vc1", "wmv1", "wmv2", "wmv3", "flv1")      # neither MP4 nor MOV holds these
+TELEVISION = ("h264", "hevc", "prores", "dnxhd", "mpeg2video", "mjpeg")     # copied as they are when the rate is right
 STEMS = {"DX": "Dialogue", "MX": "Music", "FX": "Effects", "VO": "Narration", "DME": "DME-no-narrator"}
 
 
@@ -33,12 +37,14 @@ class Check:
 class Delivery:
     folder: str = ""
     version: int = 1
-    files: dict = field(default_factory=dict)       # TV, WEB, VIDEO, DX, MX, FX, VO, DME, CUES -> path
+    files: dict = field(default_factory=dict)       # TV, WEB, VIDEO, TVVIDEO, DX, MX, FX, VO, DME, CUES -> path
     checks: list = field(default_factory=list)
     mix: mix.Mix | None = None
     listen: tuple = ()
     cues: list = field(default_factory=list)
     own: dict = field(default_factory=dict)         # measured from the finished files
+    place: places.Place = places.BUILT_IN[0]
+    rate: Fraction = Fraction(0)                    # of the picture for television
 
     @property
     def status(self):
@@ -61,12 +67,14 @@ def place(timeline, reference, result):
     return first, frames
 
 
-def work(timeline, edited, speech, reference, result, out, name, progress=lambda f, m: None) -> Delivery:
+def work(timeline, edited, speech, reference, result, out, name, progress=lambda f, m: None, where="") -> Delivery:
+    """`where` is a place from places.txt. Without one the sound for television follows the film's own frame rate."""
     d = Delivery()
+    d.place, asked = places.choose(where, reference.fps if reference else timeline.fps)
     first, frames = place(timeline, reference, result)
     if frames <= 0:
         return d
-    d.mix = plan = mix.plan(edited, speech, first, frames, lambda f, m: progress(0.42 * f, m))
+    d.mix = plan = mix.plan(edited, speech, first, frames, lambda f, m: progress(0.42 * f, m), d.place.loudness, d.place.peak)
     if plan.tv is None:
         timeline.add_issue("error", "nothing-to-hear", "The film has no sound that could be exported.")
         return d
@@ -74,12 +82,12 @@ def work(timeline, edited, speech, reference, result, out, name, progress=lambda
         d.version += 1
     d.folder = os.path.join(out, f"Final v{d.version}")
     stems = os.path.join(d.folder, "Stems")
-    need = frames * 2 * 3 * 7 + (os.path.getsize(reference.path) if reference else 0)
+    need = frames * 2 * 3 * 7 + (os.path.getsize(reference.path) * (3 if asked else 1) if reference else 0)
     free = __import__("shutil").disk_usage(out).free
     if need + 1e9 > free:
         raise MediaError(f"Not enough disk space: the finished files need {need / 1e9:.1f} GB.")
     stem = f"{name}_v{d.version}_{datetime.date.today():%Y%m%d}"
-    d.files = {"TV": os.path.join(d.folder, f"{stem}_FullMix_TV_Stereo_{plan.tv.target:.0f}LUFS.wav"),
+    d.files = {"TV": os.path.join(d.folder, f"{stem}_FullMix_{d.place.name.replace(" ", "")}_Stereo_{plan.tv.target:.0f}LUFS.wav"),
                "WEB": os.path.join(d.folder, f"{stem}_FullMix_YouTube_Stereo_{plan.web.target:.0f}LUFS.wav")}
     mixed = all(c.finished for _, c in edited.clips())      # one sound with everything in it has no stems
     parts = [k for k in STEMS if not mixed and ( k == "DME" or any(c.role in mix.BUSES[k] for _, c in edited.clips() if not c.mute))]
@@ -90,6 +98,8 @@ def work(timeline, edited, speech, reference, result, out, name, progress=lambda
     mix.export(edited, plan, d.files, start, name, lambda f, m: progress(0.42 + 0.23 * f, m))
     progress(0.65, "Putting the sound on the picture")
     coded = _picture(d, reference, timeline, stem, edited, start, name)
+    if asked and reference is not None:
+        _television(d, reference, timeline, stem, lambda f: progress(0.67 + 0.08 * f, f"Making the picture for {d.place.name}"))
     progress(0.75, "Checking the finished files")
     d.checks = _check(timeline, edited, d, reference, result, coded, start, progress)
     d.cues = cues(timeline, edited, first / SR)
@@ -108,7 +118,7 @@ def _picture(d, reference, timeline, stem, edited, start, name):
     """The reference picture with the YouTube sound. Returns (loudness, true peak) after the AAC coder."""
     if reference is None:
         return None
-    ext = ".mp4" if reference.codec in MP4 else ".mov"
+    ext = ".mp4" if reference.codec in MP4 else ".mkv" if reference.codec in MKV else ".mov"
     path = os.path.join(d.folder, f"{stem}_with new sound{ext}")
     for attempt in range(3):
         part = path + ".part" + ext
@@ -131,9 +141,60 @@ def _picture(d, reference, timeline, stem, edited, start, name):
     return measured
 
 
+def _television(d, reference, timeline, stem, progress):
+    """The picture at a rate this television takes, with its own mix as 24-bit sound. A picture that already fits is copied."""
+    d.rate = d.place.rate_for(reference.fps)
+    copy = d.rate == reference.fps and not reference.variable and reference.codec in TELEVISION
+    if reference.hdr and not copy:
+        timeline.add_issue("warning", "hdr", "The picture is HDR and was not converted. Ask the editor for an export at the right rate.",
+                           detail=f"{float(d.rate):.5g}")
+        return
+    path = os.path.join(d.folder, f"{stem}_{d.place.name.replace(' ', '')}_{float(d.rate):.5g}fps.mov")
+    part = path + ".part.mov"
+    begin = [find_tool("ffmpeg"), "-v", "error", "-y", "-progress", "pipe:1", "-nostats", "-i", reference.path, "-i", d.files["TV"], "-map", "0:v:0", "-map", "1:a:0"]
+    end = ["-c:a", "pcm_s24le", "-movflags", "+faststart", part]
+    # Frames are repeated or left out, never blended: the length and the sync stay, and nothing smears.
+    change = ["-vf", ("bwdif=mode=send_frame:deint=interlaced," if reference.interlaced else "") + f"fps={d.rate},format=yuv420p,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+              "-r", str(d.rate)]
+    ways = [["-c:v", "copy"]] if copy else [change + ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "17", "-b:v", "0"],
+                                            change + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "15"]]
+    for way in ways:
+        if _run_with_progress(begin + way + end, reference.picture, progress):
+            os.replace(part, path)
+            d.files["TVVIDEO"] = path
+            break
+    else:
+        timeline.add_issue("warning", "no-tv-picture", "The picture for television could not be made. Use the WAV file.")
+        return
+    if not copy:
+        timeline.add_issue("info" if abs(float(reference.fps / d.rate) - 1) < 0.002 and not reference.variable else "warning", "rate-changed",
+                           "The picture's frame rate was changed. Movement can look less even.",
+                           detail=f"{float(reference.fps):.5g} > {float(d.rate):.5g}")
+
+
+def _run_with_progress(args, seconds, progress):
+    """Runs ffmpeg and leaves no half file, also when somebody presses Stop."""
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as p:
+        try:
+            for line in p.stdout:
+                m = re.match(rb"out_time_us=(\d+)", line)
+                if m:
+                    progress(min(1.0, int(m[1]) / 1e6 / max(seconds, 1)))
+            good = p.wait() == 0
+        except BaseException:
+            p.kill()
+            p.wait()
+            if os.path.exists(args[-1]):
+                os.remove(args[-1])
+            raise
+    if not good and os.path.exists(args[-1]):
+        os.remove(args[-1])
+    return good
+
+
 def second_meter(path):
     """(integrated loudness, true peak) by ffmpeg, which shares no code with this tool."""
-    import subprocess
     r = subprocess.run([find_tool("ffmpeg"), "-hide_banner", "-nostats", "-i", path, "-map", "0:a:0", "-af", "ebur128=peak=true:framelog=quiet",
                         "-f", "null", "-"], capture_output=True, stdin=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -158,8 +219,8 @@ def _check(timeline, edited, d, reference, result, coded, start, progress):
     d.own = own
     tv, tv2 = own["TV"], other["TV"]
     good = abs(tv["loudness"] - m.tv.target) <= 0.2 and abs(tv2[0] - m.tv.target) <= 0.25
-    out.append(Check("tv-loudness", "pass" if good else "fail", dict(own=tv["loudness"], other=tv2[0])))
-    out.append(Check("tv-peak", "pass" if max(tv["peak"], tv2[1]) <= mix.TV_PEAK + 0.05 else "fail", dict(own=tv["peak"], other=tv2[1])))
+    out.append(Check("tv-loudness", "pass" if good else "fail", dict(own=tv["loudness"], other=tv2[0], target=m.tv.target, place=d.place.name)))
+    out.append(Check("tv-peak", "pass" if max(tv["peak"], tv2[1]) <= d.place.peak + 0.05 else "fail", dict(own=tv["peak"], other=tv2[1], limit=d.place.peak, place=d.place.name)))
     web, web2 = own["WEB"], other["WEB"]
     good = abs(web["loudness"] - m.web.target) <= 0.3
     out.append(Check("web-loudness", "pass" if good else "fail", dict(own=web["loudness"], other=web2[0], target=m.web.target,
@@ -280,6 +341,10 @@ def _lengths(d, reference, start):
         made = sync.probe(d.files["VIDEO"])
         if abs(made.picture - reference.picture) > 0.05:
             wrong.append("VIDEO")
+    if "TVVIDEO" in d.files:
+        made = sync.probe(d.files["TVVIDEO"])
+        if abs(made.picture - reference.picture) > 1.5 / float(d.rate) + 0.02 or made.fps != d.rate or made.variable:
+            wrong.append("TVVIDEO")
     return Check("length", "fail" if wrong else "pass", dict(seconds=want / SR, wrong=", ".join(wrong)))
 
 
@@ -289,8 +354,16 @@ def _output_sync(d, reference, result):
         return [Check("out-sync", "info", {})]
     if result.status == "failed":
         return [Check("out-sync", "fail", {"before": True})]
-    with ThreadPoolExecutor(2) as pool:
-        ref, made = pool.map(sync.reference_audio, (reference.path, d.files.get("VIDEO") or d.files["TV"]))
+    results = []
+    with ThreadPoolExecutor(3) as pool:
+        ref, *finished = pool.map(sync.reference_audio, [reference.path] + ([d.files[k] for k in ("VIDEO", "TVVIDEO") if k in d.files] or [d.files["TV"]]))
+    for made in finished:
+        results.append(_compare(ref, made))
+    order = ["info", "pass", "warn", "fail"]
+    return [max(results, key=lambda c: order.index(c.status))]
+
+
+def _compare(ref, made):
     n, errors, where = 8 * sync.SR, [], set()
     length = min(len(ref), len(made))
     for i in range(24):
@@ -303,12 +376,12 @@ def _output_sync(d, reference, result):
             errors.append(abs(lag))
             where.add(min(2, 3 * i // 24))
     if not errors:
-        return [Check("out-sync", "info", {})]
+        return Check("out-sync", "info", {})
     worst = float(max(errors))
     # One odd piece is a repeating sound; a real shift moves many.
     usual = float(np.median(errors))
     status = "pass" if worst <= sync.LIMIT and len(where) == 3 else "fail" if usual > sync.LIMIT else "warn"
-    return [Check("out-sync", status, dict(worst=worst * 1000, count=len(errors), usual=usual * 1000))]
+    return Check("out-sync", status, dict(worst=worst * 1000, count=len(errors), usual=usual * 1000))
 
 
 # --------------------------------------------------------------- cue list and listening

@@ -18,7 +18,7 @@ import soundfile as sf
 from scipy.ndimage import minimum_filter1d, uniform_filter1d
 from scipy.signal import resample_poly, sosfilt
 
-from . import clean
+from . import clean, styles
 from .dialogue import TARGET
 from .render import read_clip
 
@@ -28,7 +28,6 @@ MS = SR // 1000
 WINDOW = 30 * SR                    # the film is worked through in half minutes
 BUSES = {"VO": ("VO",), "DX": ("DX", "AR"), "MX": ("MX",), "FX": ("FX", "?")}
 
-UNDER_SPEECH = {"MX": 13.0, "FX": 10.0, "DME": 13.0}    # LU below the speech
 DEEPEST = {"MX": 24.0, "FX": 18.0, "DME": 24.0}         # dB, most that a line goes down
 ALONE = -20.0                       # LUFS short-term that music and effects stay under when nobody talks
 KEEP_BALANCE = (-10.0, 6.0)         # dB, how far music and effects follow the speech's change of level
@@ -300,7 +299,7 @@ def _rider(power):
 
 # ------------------------------------------------------------------------ planning
 
-def plan(timeline, speech, first, frames, progress=lambda f, m: None) -> Mix:
+def plan(timeline, speech, first, frames, progress=lambda f, m: None, target=TV_TARGET, peak=TV_PEAK) -> Mix:
     """Listens to the whole film twice and decides every level. Nothing is written."""
     mix = Mix(first, frames)
     buses = {name: Bus(timeline, roles) for name, roles in BUSES.items()}
@@ -323,16 +322,17 @@ def plan(timeline, speech, first, frames, progress=lambda f, m: None) -> Mix:
     power = {name: p * mix.gains[name] ** 2 for name, p in power.items()}
 
     talk = speech.talk if speech else []
+    under = (speech.style if speech else styles.DOCUMENTARY).under
     sync = _blocks([(a, b) for a, b, role in talk if role != "VO"], count, first)
     narrator = _blocks([(a, b) for a, b, role in talk if role == "VO"], count, first)
     for name in ("MX", "FX"):
-        line = _line(power[name], sync, TARGET - UNDER_SPEECH[name], DEEPEST[name], ALONE)
+        line = _line(power[name], sync, TARGET - under[name], DEEPEST[name], ALONE)
         mix.lines[name] = _points(line, first)
         power[name] = power[name] * _on_grid(mix.lines[name], count, first) ** 2
         heard = sync & (lufs(power[name]) > -60)
         mix.lowered[name] = float(-np.median(line[heard])) if heard.any() else 0.0
     dme = power["DX"] + power["MX"] + power["FX"]
-    line = _line(dme, narrator, TARGET - UNDER_SPEECH["DME"], DEEPEST["DME"], None)
+    line = _line(dme, narrator, TARGET - under["DME"], DEEPEST["DME"], None)
     mix.lines["DME"] = _points(line, first)
     dip = _on_grid(mix.lines["DME"], count, first) ** 2
     heard = narrator & (lufs(dme) > -60)
@@ -360,10 +360,10 @@ def plan(timeline, speech, first, frames, progress=lambda f, m: None) -> Mix:
     if integrated(tenths) <= -70:
         return mix                                      # nothing to hear, nothing to deliver
     progress(0.96, "Setting the loudness")
-    mix.tv = _finish(total, peaks, TV_TARGET, TV_PEAK)
+    mix.tv = _finish(total, peaks, target, peak)
     rider = _rider(tenths)
-    for target in WEB_TARGETS:
-        mix.web = _finish(total, peaks, target, WEB_PEAK, rider)
+    for loud in WEB_TARGETS:
+        mix.web = _finish(total, peaks, loud, WEB_PEAK, rider)
         if mix.web.limiting <= WEB_LIMIT:
             break
     mix._total, mix._peaks, mix._ride = total, peaks, rider

@@ -12,6 +12,8 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
+from . import places, styles
+
 WALL, RAIL, PALE, DIM, KEY, KEY_OVER = "#2f3841", "#3b4650", "#eef1f3", "#a9b4bd", "#e8b04a", "#f4c56d"
 GOOD, BAD = "#8fcf9b", "#ff8d7a"
 LANES = (("VO", "Narrator", "#e2709f"), ("DX", "Speech", "#e0685d"), ("MX", "Music", "#6cbd7a"), ("FX", "Effects", "#6299de"))
@@ -39,10 +41,11 @@ class App:
         icon = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Doc Post.ico")
         if os.path.isfile(icon):
             root.iconbitmap(icon)
-        w, h = self.px(900), self.px(500)
+        w, h = self.px(900), self.px(560)
         root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
         root.minsize(w, h)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        self.choice, self.style = tk.StringVar(root, ""), tk.StringVar(root, "documentary")
         self.film = tk.Canvas(root, bg=WALL, highlightthickness=0, height=self.px(200))
         self.film.pack(fill="x", padx=self.px(32), pady=(self.px(28), 0))
         self.film.bind("<Configure>", lambda e: self.draw())
@@ -122,10 +125,25 @@ class App:
                   "Without an AAF: the video alone, or a folder with separate sound files.", color=DIM)
         self.text("You can also drop a film or its folder on the Doc Post icon. Your files are only read.", color=DIM)
         self.buttons(("Choose the film", self.choose_file, True), ("Choose a folder", self.choose_folder, False))
+        try:
+            known = places.load()
+        except places.PlaceError as e:
+            self.text(str(e), color=BAD)
+            return
+        self.choices("Kind", self.style, [(s.code, s.name) for s in styles.STYLES.values()])
+        self.choices("Make it for", self.choice, [("", "YouTube, TV sound to match")] + [(p.code, f"YouTube and {p.name}") for p in known.values()])
+
+    def choices(self, title, variable, options):
+        row = tk.Frame(self.page, bg=WALL)
+        row.pack(anchor="w", pady=(self.px(10), 0))
+        tk.Label(row, text=title, bg=WALL, fg=DIM, font=(BODY, 11), width=10, anchor="w").pack(side="left")
+        for code, words in options:
+            tk.Radiobutton(row, text=words, value=code, variable=variable, bg=WALL, fg=PALE, selectcolor=RAIL, activebackground=WALL,
+                           activeforeground=PALE, font=(BODY, 11), bd=0, highlightthickness=0).pack(side="left", padx=(0, self.px(14)))
 
     def choose_file(self):
         path = filedialog.askopenfilename(title="Choose the film", filetypes=[
-            ("AAF or video", "*.aaf *.mp4 *.mov *.mxf *.mkv *.avi *.m4v *.mpg"), ("All files", "*.*")])
+            ("AAF or video", "*.aaf *.mp4 *.mov *.mxf *.mkv *.avi *.m4v *.mpg *.mpeg *.webm *.mts *.m2ts *.wmv"), ("All files", "*.*")])
         if path:
             self.run(path)
 
@@ -139,7 +157,7 @@ class App:
         handle, self.file = tempfile.mkstemp(".status", "doc post ")
         os.close(handle)
         start = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "start.py")
-        self.engine = subprocess.Popen([sys.executable, start, "run", self.path, "--status", self.file, *more],
+        self.engine = subprocess.Popen([sys.executable, start, "run", self.path, "--status", self.file, "--style", self.style.get(), *(["--for", self.choice.get()] if self.choice.get() else []), *more],
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         self.clear()
         self.root.title(f"{os.path.splitext(os.path.basename(self.path))[0]} - Doc Post")
@@ -192,7 +210,7 @@ class App:
             self.text("Did not pass: " + ", ".join(FAILED.get(c, c) for c in s.get("failed", "").split(",")) + ". The report says why.")
         else:
             self.text("The film's sound is finished", 20, GOOD, HEAD, (4, 8))
-            self.text(f"TV {s['tv_loudness']} LUFS and YouTube {s['web_loudness']} LUFS"
+            self.text(f"{s.get('place', 'TV')} {s['tv_loudness']} LUFS and YouTube {s['web_loudness']} LUFS"
                       + (f", with {s['stems']} separate stems." if s.get("stems", "0") != "0" else ".")
                       + f" {s['passed']} checks passed.")
         if spots:

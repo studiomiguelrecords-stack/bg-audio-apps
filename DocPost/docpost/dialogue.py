@@ -15,7 +15,7 @@ from fractions import Fraction
 import numpy as np
 import soundfile as sf
 
-from . import clean, intake
+from . import automix, clean, intake, styles
 from .model import Clip, Media, Source, Timeline, Track
 from .render import mixdown, read_clip
 
@@ -60,13 +60,16 @@ class Result:
     filled: int = 0
     unfilled: int = 0
     muted_doubles: int = 0
+    closed: int = 0         # microphones that open and close with their speaker
+    closed_seconds: float = 0.0
+    style: styles.Style = styles.DOCUMENTARY
     listen: tuple = ()
     talk: list = field(default_factory=list)            # (start, end, role) of everything that is said, in film seconds
 
 
-def work(timeline: Timeline, folder: str, progress=lambda f, m: None):
+def work(timeline: Timeline, folder: str, progress=lambda f, m: None, style=styles.DOCUMENTARY):
     """Returns (edited timeline, Result)."""
-    result = Result()
+    result = Result(style=style)
     edited = copy.copy(timeline)
     edited.tracks = copy.deepcopy(timeline.tracks)
     edited.media = timeline.media                       # shared: the project needs both sets
@@ -92,16 +95,27 @@ def work(timeline: Timeline, folder: str, progress=lambda f, m: None):
         clip.offset -= Fraction(region.start, source_rate)
         clip.sources = [Source(region.key, 0)]
         clip.region = region
+        clip.away = []
+    progress(0.85, "Choosing who is heard")
+    closed = automix.find(edited, clips, read_clip, _clip_curve)
     _choose_microphones(edited, clips, result)
+    if result.muted_doubles and closed:                 # the one that stays may have been closed for the one that went
+        for _, clip in clips:
+            clip.away = []
+        closed = automix.find(edited, clips, read_clip, _clip_curve)
     progress(0.86, "Evening out the levels")
     for _, clip in clips:
         _level(edited, clip, result)
+        if id(clip) in closed:                          # after the levels: a closed microphone must not be raised again
+            _add_line(clip, automix.line(closed[id(clip)], float(clip.length)))
+            result.closed += 1
+            result.closed_seconds += sum(b - a for a, b in closed[id(clip)])
     progress(0.93, "Filling the pauses")
     _soften_edges(edited, clips)
     _fill(edited, clips, folder, result)
     result.talk = _talk(edited, clips)
     for _, clip in clips:
-        del clip.region, clip.track_gain
+        del clip.region, clip.track_gain, clip.away
     progress(0.96, "Writing files to compare")
     result.listen = _listen(timeline, edited, os.path.join(os.path.dirname(os.path.dirname(folder)), "Listen"))
     return edited, result
@@ -176,7 +190,7 @@ def _clean(timeline, regions, folder, progress, result):
     def first(item):
         region, length = item
         sr = timeline.media[region.media].sample_rate
-        treatment = clean.TREATMENTS[region.role]
+        treatment = result.style.treatment(clean.TREATMENTS[region.role])
         raw = _load(timeline, region)
         sound, region.speech, region.findings = clean.prepare(raw, sr, treatment, SpeechDetector())
         region.findings.clipped = clean.count_clipped(raw, sr)
@@ -191,7 +205,7 @@ def _clean(timeline, regions, folder, progress, result):
         region, length = item
         media = timeline.media[region.media]
         sr = media.sample_rate
-        treatment = clean.TREATMENTS[region.role]
+        treatment = result.style.treatment(clean.TREATMENTS[region.role])
         before = _load(timeline, region)
         sound = np.load(temp[id(region)])
         os.remove(temp[id(region)])
@@ -293,7 +307,12 @@ def _clip_curve(timeline, clip):
     t = (np.arange(len(clip.region.speech)) + 0.5) * step
     t = (t - float(clip.offset)) / float(clip.rate)
     inside = (t >= 0) & (t < float(clip.length))
-    return t[inside], clip.region.speech[inside]
+    t, p = t[inside], clip.region.speech[inside]
+    if clip.away:                                       # somebody else's voice on this microphone
+        p = p.copy()
+        for a, b in clip.away:
+            p[(t >= a) & (t < b)] = 0
+    return t, p
 
 
 def _clip_loudness(timeline, clip, sr=48000):
@@ -318,7 +337,9 @@ def _choose_microphones(edited, clips, result):
     for group in groups.values():
         while len(group) > 1:
             (_, a), (_, b) = group[0], group[1]
-            better = _same_voice(edited, a, b)
+            # A microphone that somebody has for themselves is never a double, however much it hears of the others.
+            both = all((_clip_curve(edited, c)[1] > 0.5).sum() * clean.VAD_STEP / clean.VAD_SR > 1 for c in (a, b)) and (a.away or b.away)
+            better = None if both else _same_voice(edited, a, b)
             if better is None:
                 group.pop(0)
                 continue
@@ -360,7 +381,8 @@ def _level(timeline, clip, result, sr=48000):
         return
     if before <= -70:
         # Hardly any speech: as much as the rest of this recording would need.
-        change = TARGET - clip.region.usual - 20 * np.log10(max(clip.gain * clip.track_gain, 1e-3)) if clip.region.usual > -70 else 0.0
+        # With only other people's voices in it, there is nothing to raise.
+        change = 0.0 if clip.away else TARGET - clip.region.usual - 20 * np.log10(max(clip.gain * clip.track_gain, 1e-3)) if clip.region.usual > -70 else 0.0
     else:
         change = TARGET - before
     change = float(np.clip(change, -MOST_CHANGE[clip.role], MOST_CHANGE[clip.role]))
@@ -374,17 +396,13 @@ def _level(timeline, clip, result, sr=48000):
         for a, b in phrases:
             part = x[int(a * sr):int(b * sr)]
             use = np.interp(a + np.arange(len(part)) / sr, t, p) > 0.5
-            most = PHRASE_CHANGE[clip.role]
+            most = PHRASE_CHANGE[clip.role] * result.style.phrases
             moves.append(float(np.clip(0.75 * (before - _loud(part * clip.track_gain, sr, use)), -most, most)) if use.any() else 0.0)
     if moves and max(abs(m) for m in moves) > 0.5:
         line = []
         for (a, b), m in zip(phrases, moves):
             line += [(max(0.0, a - 0.06), m), (min(length, b + 0.10), m)]
-        own = clip.envelope
-        times = sorted({round(v, 4) for v, _ in line} | {round(float(v), 4) for v, _ in own})
-        dB = np.interp(times, [v for v, _ in line], [m for _, m in line])
-        base = np.interp(times, [float(v) for v, _ in own], [g for _, g in own]) if own else np.ones(len(times))
-        clip.envelope = [(Fraction(v).limit_denominator(10000), float(g * 10 ** (d / 20))) for v, g, d in zip(times, base, dB)]
+        _add_line(clip, line)
         now = _clip_loudness(timeline, clip)
         change += float(np.clip(before - now, -2, 2))   # the line must not change how loud the clip is as a whole
     peak = 20 * np.log10(np.max(np.abs(read_clip(timeline, clip, sr))) * clip.track_gain + 1e-9) if len(x) else -120
@@ -393,6 +411,15 @@ def _level(timeline, clip, result, sr=48000):
     if before > -70 and not clip.mute:
         result.before.setdefault(clip.role, []).append(before)
         result.after.setdefault(clip.role, []).append(_clip_loudness(timeline, clip))
+
+
+def _add_line(clip, line):
+    """Puts [(seconds, dB)] on top of the level line that a clip has."""
+    own = clip.envelope
+    times = sorted({round(v, 4) for v, _ in line} | {round(float(v), 4) for v, _ in own})
+    dB = np.interp(times, [v for v, _ in line], [m for _, m in line])
+    base = np.interp(times, [float(v) for v, _ in own], [g for _, g in own]) if own else np.ones(len(times))
+    clip.envelope = [(Fraction(v).limit_denominator(10000), float(g * 10 ** (d / 20))) for v, g, d in zip(times, base, dB)]
 
 
 # ---------------------------------------------------------- edges and pauses

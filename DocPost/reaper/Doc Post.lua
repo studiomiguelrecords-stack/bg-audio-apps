@@ -24,6 +24,10 @@ local ROLES = {
 
 local folder = r.GetExtState("DocPost", "folder")
 local clean_speech = r.GetExtState("DocPost", "clean") ~= "0"
+local where = r.GetExtState("DocPost", "where")
+local styles = {{"documentary", "Documentary"}, {"reality", "Reality"}, {"film", "Film"}}
+local style = 1
+for i, s in ipairs(styles) do if s[1] == r.GetExtState("DocPost", "style") then style = i end end
 local status, status_file = {}, nil
 local screen, message = "start", ""
 local last_read, started, use_missing = 0, 0, false
@@ -69,8 +73,25 @@ local function forget_status_file()
   status_file = nil
 end
 
+-- "" is automatic; the others are the lines of places.txt.
+local places = {{"", "YouTube, TV sound to match"}}
+do
+  local f = config.engine and io.open(config.engine .. "/places.txt", "r")
+  for line in f and f:lines() or function() end do
+    local code, name = line:match("^%s*(%w+)%s*=%s*([^,]+),")
+    if code then places[#places + 1] = {code:lower(), "YouTube and " .. name} end
+  end
+  if f then f:close() end
+end
+
+local function place_index()
+  for i, p in ipairs(places) do if p[1] == where then return i end end
+  return 1
+end
+
 local function make_film(more)
-  start_engine("run", (more or "") .. (clean_speech and "" or " --no-clean"))
+  local code = places[place_index()][1]
+  start_engine("run", (more or "") ..  " --style " .. styles[style][1] .. (code ~= "" and " --for " .. code or "") .. (clean_speech and "" or " --no-clean"))
 end
 
 local function take(path)
@@ -292,6 +313,95 @@ local function move_selected(role)
             (untouched > 0 and "They are not cleaned. " or "") .. "Ctrl+Z takes it back."
 end
 
+-- Sounds from the browser ------------------------------------------------------------------------
+
+local sounds, sounds_size, sounds_read = {}, nil, 0
+local auto_insert = r.GetExtState("DocPost", "auto_insert") ~= "0"
+
+-- The button in the browser adds a line to Sounds.txt for every sound it downloads.
+local function read_sounds()
+  if not config.sounds or r.time_precise() - sounds_read < 0.5 then return end
+  sounds_read = r.time_precise()
+  local f = io.open(config.sounds .. "/Sounds.txt", "rb")
+  local all = f and f:read("a") or ""
+  if f then f:close() end
+  if #all == sounds_size or (all ~= "" and all:sub(-1) ~= "\n") then return end
+  local first, before = sounds_size == nil, #sounds
+  sounds_size, sounds = #all, {}
+  for line in all:gmatch("[^\n]+") do
+    local t = {}
+    for v in (line .. "\t"):gmatch("(.-)\t") do t[#t + 1] = v end
+    if #t >= 8 then
+      sounds[#sounds + 1] = {path = t[1], title = t[2], seconds = tonumber(t[3]) or 0, peak = tonumber(t[4]) or 0,
+                             use = t[5], licence = t[6], author = t[7], link = t[8]}
+    end
+  end
+  return not first and #sounds > before and before + 1 or nil
+end
+
+-- A track of its own inside the Effects folder, so a sound dips under the narrator and lands in the effects stem.
+local function sounds_track(from, to)
+  for i = 0, r.CountTracks(0) - 1 do
+    local t = r.GetTrack(0, i)
+    if track_name(t):find("^FX Downloaded") then
+      local free = true
+      for k = 0, r.CountTrackMediaItems(t) - 1 do
+        local item = r.GetTrackMediaItem(t, k)
+        local a = r.GetMediaItemInfo_Value(item, "D_POSITION")
+        if a < to and a + r.GetMediaItemInfo_Value(item, "D_LENGTH") > from then free = false break end
+      end
+      if free then return t end
+    end
+  end
+  local _, at = role_folder(ROLES[5])
+  if not at then
+    for i = 0, r.CountTracks(0) - 1 do
+      if track_name(r.GetTrack(0, i)):find("^DME ") then at = i break end
+    end
+  end
+  at = at and at + 1 or r.CountTracks(0)
+  r.InsertTrackAtIndex(at, false)
+  local new = r.GetTrack(0, at)
+  r.GetSetMediaTrackInfo_String(new, "P_NAME", "FX Downloaded", true)
+  r.SetMediaTrackInfo_Value(new, "I_CUSTOMCOLOR", r.ColorToNative(ROLES[5][3], ROLES[5][4], ROLES[5][5]) | 0x1000000)
+  return new
+end
+
+local USE = {free = "free to use", credit = "name the author", limited = "limited licence", no = "NOT CLEARED"}
+
+local function insert_sound(s)
+  local source = r.file_exists(s.path) and r.PCM_Source_CreateFromFile(s.path)
+  if not source then message = "The file is gone: " .. s.path return end
+  r.Undo_BeginBlock()
+  local at = r.GetCursorPosition()
+  local length = r.GetMediaSourceLength(source)
+  local item = r.AddMediaItemToTrack(sounds_track(at, at + length))
+  local take = r.AddTakeToMediaItem(item)
+  r.SetMediaItemTake_Source(take, source)
+  r.SetMediaItemInfo_Value(item, "D_POSITION", at)
+  r.SetMediaItemInfo_Value(item, "D_LENGTH", length)
+  -- Sounds from the web are often as loud as they can be. The peak goes to -12 dB, on the item's own volume.
+  r.SetMediaItemInfo_Value(item, "D_VOL", 10 ^ (math.min(0, -12 - s.peak) / 20))
+  local cleared = s.use == "free" or s.use == "credit"
+  r.GetSetMediaItemTakeInfo_String(take, "P_NAME", (cleared and "" or USE[s.use] and USE[s.use] .. " - " or "NOT CLEARED - ") .. s.title, true)
+  r.GetSetMediaItemInfo_String(item, "P_NOTES", s.title .. "\r\n" .. s.author .. "\r\n" .. s.licence .. "\r\n" .. s.link, true)
+  if not cleared then r.SetMediaItemInfo_Value(item, "I_CUSTOMCOLOR", r.ColorToNative(220, 60, 50) | 0x1000000) end
+  r.UpdateItemInProject(item)
+  r.UpdateArrange()
+  r.PCM_Source_BuildPeaks(source, 0)
+  r.Undo_EndBlock("Doc Post: add a downloaded sound", -1)
+  message = "Added at the cursor: " .. s.title
+end
+
+local function search(address, tail)
+  local ok, words = r.GetUserInputs("Find a sound", 1, "What sound?,extrawidth=180", r.GetExtState("DocPost", "sound"))
+  if not ok or words:match("^%s*$") then return end
+  r.SetExtState("DocPost", "sound", words, false)
+  words = words:gsub("[^%w]", function(c) return string.format("%%%02X", c:byte()) end)
+  -- rundll32 hands the address to the browser without a command line that could be misread.
+  r.ExecProcess('rundll32.exe url.dll,FileProtocolHandler "' .. address .. words .. tail .. '"', -1)
+end
+
 -- Screens ---------------------------------------------------------------------------------------
 
 local screens = {}
@@ -308,9 +418,51 @@ function screens.start()
     r.SetExtState("DocPost", "clean", clean_speech and "1" or "0", true)
   end
   text(240, 270, clean_speech and "Cleans the speech, mixes and exports" or "Only sorts the clips and checks sync", 15, 150)
+  if button(24, 304, 260, 34, places[place_index()][2]) then
+    where = places[place_index() % #places + 1][1]
+    r.SetExtState("DocPost", "where", where, true)
+  end
+  if button(300, 304, 160, 34, styles[style][2]) then
+    style = style % #styles + 1
+    r.SetExtState("DocPost", "style", styles[style][1], true)
+  end
+  text(476, 312, "Press to change", 15, 150)
+  if button(240, 346, 200, 34, "Sounds from the browser") then screen, message = "sounds", "" end
   if role_folder(ROLES[1]) or role_folder(ROLES[2]) or role_folder(ROLES[4]) or role_folder(ROLES[5]) then
-    text(24, 320, "This project is a Doc Post session.", 16, 180)
     if button(24, 346, 200, 34, "Correct the sorting") then screen, message = "sort", "" end
+  end
+end
+
+function screens.sounds()
+  text(24, 60, "Sounds from the browser", 20)
+  if button(24, 96, 180, 38, "Find on Freesound", 60, 110, 190) then
+    search("https://freesound.org/search/?q=", "&f=license%3A%22Creative+Commons+0%22")
+  end
+  if button(218, 96, 180, 38, "Find on YouTube", 60, 110, 190) then
+    search("https://www.youtube.com/results?search_query=", "+sound+effect&sp=EgIwAQ%3D%3D")
+  end
+  if button(412, 96, 184, 38, auto_insert and "Add by itself: on" or "Add by itself: off") then
+    auto_insert = not auto_insert
+    r.SetExtState("DocPost", "auto_insert", auto_insert and "1" or "0", true)
+  end
+  if not config.sounds then
+    wrap(24, 150, "The sounds folder is not set up. Run the Doc Post installer again.", W - 48, 16, 210)
+  elseif #sounds == 0 then
+    wrap(24, 150, "Press Sound to REAPER on a page in the browser. The sound comes here" ..
+         (auto_insert and " and goes in at the cursor." or "."), W - 48, 16, 180)
+  end
+  local y = 148
+  for i = #sounds, math.max(1, #sounds - 4), -1 do
+    local s = sounds[i]
+    text(24, y + 1, fit(s.title, W - 340, 16), 16, 225)
+    text(W - 300, y + 1, string.format("%.1f s, %s", s.seconds, USE[s.use] or "NOT CLEARED"), 15, 150)
+    if button(W - 124, y - 3, 100, 28, "Add") then insert_sound(s) end
+    y = y + 35
+  end
+  text(24, H - 100, fit(message, W - 48, 16), 16, 210)
+  if button(24, H - 58, 180, 36, "Back") then screen, message = "start", "" end
+  if config.sounds and button(218, H - 58, 180, 36, "Open the folder") then
+    r.ExecProcess('explorer.exe "' .. config.sounds .. '"', -1)
   end
 end
 
@@ -359,7 +511,7 @@ function screens.done()
   text(24, 60, not made and "The session is ready" or bad and "Finished, but not ready to deliver" or "The film's sound is finished", 22)
   local y = 98
   if made then
-    y = row(y, "Loudness", "TV " .. status.tv_loudness .. " LUFS,  YouTube " .. status.web_loudness .. " LUFS")
+    y = row(y, "Loudness", (status.place or "TV") .. " " .. status.tv_loudness .. " LUFS,  YouTube " .. status.web_loudness .. " LUFS")
     y = row(y, "Checks", bad and "NOT passed: " .. (status.failed or "") .. ". See the report" or
             status.passed .. " passed" .. (status.warned ~= "0" and ", " .. status.warned .. " to look at" or ""), bad and 255 or 225)
   end
@@ -444,6 +596,11 @@ local function main()
   end
   W, H = math.max(gfx.w, 620), math.max(gfx.h, 430)
   poll()
+  local fresh = read_sounds()
+  if fresh and auto_insert and screen ~= "working" then
+    for i = fresh, #sounds do insert_sound(sounds[i]) end
+    screen = "sounds"
+  end
   local ok, dropped = gfx.getdropfile(0)
   if ok == 1 then
     gfx.getdropfile(-1)

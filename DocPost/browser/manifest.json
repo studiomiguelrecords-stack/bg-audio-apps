@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Doc Post Sounds",
+  "version": "0.4.0",
+  "description": "Sends the sound of a page to REAPER.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw3Ud5hn3aha18Afiaz7ZgQPV52HIVndoJ9gbtiBNVFFrC3T3i8QIriza1c8ORnGQdRGJ2JsVUlI+rNzLOyVRTz3Znh1RDgpjUh5LY0Ax4e/oA+knHzAtOBk3yxYXgUgUqRi/ckzU4JXTOuI4MOVVf0UrQ5jYrIfmpxvq9GTVIp4+u3sX4p5tcR2htt+zhbJczAzJ5AIsJk/ZBgYuQJQD3YJ2tCQGpd0vKodSmQ6OfWjrTvrBUK2cApCOimgus6uqo6UwuwhzrQOZGNPIpDCVUnKXh7pSNrs48qpuGPY9L9ThFPg8nCNZuLo4E6/7Z5fsy8aV11hke8ikg8Tk3ik43wIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "activeTab",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Get this sound for REAPER"
+  },
+  "icons": {
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://freesound.org/*"
+      ],
+      "js": [
+        "panel.js"
+      ]
+    }
+  ]
+}

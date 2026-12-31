@@ -1,0 +1,4 @@
+# Where a film can go. A channel's own rules always win: add a line for it here.
+# short name = name, loudness in LUFS, highest true peak in dBTP, picture rates it takes
+eu = TV Europe, -23, -1, 25 50
+us = TV USA, -24, -2, 30000/1001 60000/1001

@@ -28,6 +28,9 @@ class VideoInfo:
     picture: float = 0.0    # seconds of the picture alone
     codec: str = ""
     streams: int = 0        # of sound
+    variable: bool = False  # phones and screen recorders change the rate while they record
+    interlaced: bool = False
+    hdr: bool = False
 
 
 @dataclass
@@ -41,16 +44,41 @@ class SyncResult:
     drift: float = 0.0                  # seconds over the whole programme
 
 
+RATES = [Fraction(n) for n in (12, 15, 24, 25, 30, 48, 50, 60, 100, 120, 240)] + [Fraction(n * 1000, 1001) for n in (24, 30, 48, 60, 120, 240)]
+
+
+def frame_rate(stream) -> tuple:
+    """(frames per second, whether it varies). The average is what plays; "r" is only the finest step of the clock."""
+    def read(key):
+        a, _, b = (stream.get(key) or "0/0").partition("/")
+        return Fraction(int(a), int(b or 1)) if int(b or 1) else Fraction(0)
+    average, step = read("avg_frame_rate"), read("r_frame_rate")
+    rate = average or step
+    if not rate:
+        return Fraction(0), False
+    near = min(RATES, key=lambda r: abs(r - rate))
+    fields = step and abs(step / rate - 2) < 0.01               # interlaced files may count fields
+    if step in RATES and abs(step / rate - 1) < 0.004 and (near == step or float(stream.get("duration") or 0) < 60):
+        return step, False                                      # a short file's average is not exact
+    if abs(near / rate - 1) < 0.0003 and (fields or not step or abs(step / rate - 1) < 0.004):
+        return near, False
+    if step and abs(step / rate - 1) < 0.0003:
+        return step, False                                      # an unusual rate, but a steady one
+    return (near if abs(near / rate - 1) < 0.03 else rate.limit_denominator(1001)), True
+
+
 def probe(path: str) -> VideoInfo:
     data = json.loads(run_tool([find_tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", path]))
     video = next((s for s in data["streams"] if s["codec_type"] == "video"
                   and not s.get("disposition", {}).get("attached_pic")), None)
-    rate = Fraction(video["r_frame_rate"]) if video and video.get("r_frame_rate", "0/0") != "0/0" else Fraction(0)
+    rate, variable = frame_rate(video) if video else (Fraction(0), False)
     length = float(data["format"].get("duration", 0))
     return VideoInfo(path, rate, length, any(s["codec_type"] == "audio" for s in data["streams"]),
                      int(video.get("width", 0)) if video else 0, int(video.get("height", 0)) if video else 0,
                      float(video.get("duration", 0) or length) if video else 0.0, video.get("codec_name", "") if video else "",
-                     sum(s["codec_type"] == "audio" for s in data["streams"]))
+                     sum(s["codec_type"] == "audio" for s in data["streams"]), variable,
+                     bool(video) and video.get("field_order", "progressive") not in ("progressive", "unknown"),
+                     bool(video) and video.get("color_transfer") in ("smpte2084", "arib-std-b67"))
 
 
 def reference_audio(path: str) -> np.ndarray:

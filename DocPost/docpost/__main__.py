@@ -1,7 +1,7 @@
 """Doc Post engine.
 
     python -m docpost run  <folder, AAF or video> [--status FILE] [--aaf FILE] [--video FILE] [--no-video] [--allow-missing]
-                         [--fresh] [--no-clean]
+                         [--fresh] [--no-clean] [--for eu|us|a name from places.txt] [--style documentary|reality|film]
     python -m docpost scan <folder, AAF or video> [--status FILE]
 
 One run does everything: sorts, checks sync, cleans speech, mixes, exports the TV and YouTube versions with stems, checks the
@@ -18,12 +18,12 @@ import sys
 import threading
 import traceback
 
-from . import deliver, dialogue, intake, media, mix, report, roles, rpp, sync
+from . import deliver, dialogue, intake, media, mix, places, report, styles, roles, rpp, sync
 from .aaf_reader import AafError, read_aaf
 from .model import Timeline
 
-VERSION = 3             # raise when a stage's result changes, so that old results are not reused
-VIDEO = (".mp4", ".mov", ".mxf", ".mkv", ".avi", ".m4v", ".mpg")
+VERSION = 4             # raise when a stage's result changes, so that old results are not reused
+VIDEO = (".mp4", ".mov", ".mxf", ".mkv", ".avi", ".m4v", ".mpg", ".mpeg", ".webm", ".mts", ".m2ts", ".wmv")
 OUTPUT = "Doc Post"
 
 
@@ -153,10 +153,18 @@ def check_video(timeline, video):
     if video is None:
         timeline.add_issue("warning", "no-video", "There is no reference video, so sync was not checked.")
         return
-    if abs(video.fps - timeline.fps) > 0.002:
-        raise AafError(f"Frame rates differ: the AAF is {float(timeline.fps):.3f} fps and "
-                       f"{os.path.basename(video.path)} is {float(video.fps):.3f} fps. Ask for a matching export.")
     difference = video.duration - float(timeline.length)
+    if video.variable:
+        timeline.add_issue("info", "video-variable", "The video's frame rate varies. It is treated as a steady one.", detail=f"{float(video.fps):.5g}")
+    if abs(video.fps - timeline.fps) > 0.002:
+        # The same film at another rate is fine: seconds stay seconds, and the sync check proves it. A film that was
+        # sped up from 24 to 25 is not: every sound would have to be stretched.
+        speed = float(timeline.fps / video.fps)
+        if abs(speed - 1) > 0.02 and abs(difference) > 1 and abs(video.duration / float(timeline.length) / speed - 1) < 0.01:
+            raise AafError(f"{os.path.basename(video.path)} plays faster or slower than the AAF: it was changed from {float(timeline.fps):.5g} to "
+                           f"{float(video.fps):.5g} fps by changing its speed. Ask for a video at the speed of the edit.")
+        timeline.add_issue("info", "rates-differ", "The AAF and the video have different frame rates. The sync check shows whether they match.",
+                           detail=f"{float(timeline.fps):.5g}, {float(video.fps):.5g}")
     if abs(difference) > 1:
         timeline.add_issue("info", "video-length", f"The video is {difference:+.1f} s longer than the sequence.",
                            detail=f"{difference:+.1f}")
@@ -236,7 +244,9 @@ def fingerprint(files, *choices):
     return h.hexdigest()
 
 
-def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, fresh=False, no_clean=False):
+def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, fresh=False, no_clean=False, where="", style=""):
+    style = styles.STYLES[style or "documentary"]
+    places.choose(where, 0)                 # a wrong name is told now, not after the cleaning
     status.set(state="working", stage="Looking at the film", progress="0", message="")
     timeline, kind, aaf, videos, _ = find_film(folder, aaf, video)
     reference = None if no_video and kind != "video" else videos[0] if kind != "aaf" and len(videos) == 1 else \
@@ -246,7 +256,7 @@ def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, f
     work = os.path.join(out, "Work")
     os.makedirs(work, exist_ok=True)
     mark = fingerprint([aaf, reference.path if reference else "", *(timeline.media if kind == "files" else ())],
-                       kind, allow_missing, no_clean)
+                       kind, allow_missing, no_clean, style.code)
     save = os.path.join(work, "stages.pickle")
     done = {}
     if not fresh and os.path.isfile(save):
@@ -298,6 +308,9 @@ def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, f
         for track, clip, error in result.off:
             timeline.add_issue("error", "out-of-sync", f"\"{clip.name}\" is {error * 1000:+.1f} ms away from the video.",
                                clip.start, track.name, detail=f"{clip.name}, {error * 1000:+.1f}")
+        if result.status == "failed" and reference is not None and abs(float(timeline.fps / reference.fps) - 1) > 0.02:
+            timeline.add_issue("warning", "speed-changed", "The frame rates differ too: the video may have been sped up or slowed down. "
+                               "Ask for a video at the speed of the edit.", detail=f"{float(timeline.fps):.5g}, {float(reference.fps):.5g}")
         if result.unsure:
             timeline.add_issue("info", "sync-unsure", f"{result.unsure} clips could not be compared with certainty.",
                                detail=result.unsure)
@@ -305,7 +318,7 @@ def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, f
     if "dialogue" not in stages:
         edited, speech = None, None
         if not no_clean:
-            edited, speech = dialogue.work(timeline, _speech_folder(out), status.progress(0.25, 0.6, "Cleaning the speech"))
+            edited, speech = dialogue.work(timeline, _speech_folder(out), status.progress(0.25, 0.6, "Cleaning the speech"), style)
             for role, name, channel, found in speech.regions:
                 if found.kept_original:
                     timeline.add_issue("warning", "not-cleaned", f"\"{name}\" could not be cleaned without touching words. "
@@ -313,6 +326,9 @@ def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, f
             if speech.muted_doubles:
                 timeline.add_issue("info", "double-mic", f"{speech.muted_doubles} clips repeat the same voice from a second "
                                    "microphone. They are muted.", detail=speech.muted_doubles)
+            if speech.closed:
+                timeline.add_issue("info", "open-mics", f"{speech.closed} microphones are turned down while only somebody else talks. "
+                                   "The lines are on the clips.", detail=f"{speech.closed}, {speech.closed_seconds:.0f}")
             dialogue.soften_rest(edited)
         finish("dialogue", edited=edited, speech=speech)
     result, speech = done["sync"], done["speech"]
@@ -321,7 +337,7 @@ def run(folder, status, aaf="", video="", no_video=False, allow_missing=False, f
     if done["edited"] is not None:
         name = re.sub(r'[<>:"/\\|?*]', "_", base).strip(". ")[:60] or "Film"
         made = deliver.work(timeline, done["edited"], speech, reference, result, out, name,
-                            status.progress(0.6, 0.98, "Mixing the film"))
+                            status.progress(0.6, 0.98, "Mixing the film"), where)
         lines = mix.session_lines(made.mix) if made.mix and made.mix.tv else None
     status.progress(0.98, 1, "Writing the session")(0, "")
     project = _free_name(os.path.join(out, f"{base} - Doc Post.rpp"))
@@ -345,7 +361,7 @@ def _made(made):
     if not made or not made.files:
         return dict(final="")
     bad = [c.code for c in made.checks if c.status == "fail"]
-    return dict(final=made.folder, video=made.files.get("VIDEO", ""), tv=made.files["TV"], web=made.files["WEB"],
+    return dict(place=made.place.name, tvvideo=made.files.get("TVVIDEO", ""), final=made.folder, video=made.files.get("VIDEO", ""), tv=made.files["TV"], web=made.files["WEB"],
                 tv_loudness=f"{made.own['TV']['loudness']:.1f}", web_loudness=f"{made.own['WEB']['loudness']:.1f}",
                 stems=sum(k in made.files for k in deliver.STEMS), checks=made.status, failed=",".join(bad),
                 passed=sum(c.status == "pass" for c in made.checks), warned=sum(c.status == "warn" for c in made.checks))
@@ -386,6 +402,8 @@ def main(argv=None):
     p.add_argument("--allow-missing", action="store_true")
     p.add_argument("--fresh", action="store_true")
     p.add_argument("--no-clean", action="store_true", help="only sort and check, leave the sound as it is")
+    p.add_argument("--for", dest="where", default="", help="where the film goes: a short name from places.txt")
+    p.add_argument("--style", default="", choices=["", *styles.STYLES], help="kind of film")
     a = p.parse_args(argv)
     status = Status(a.status)
     try:
@@ -397,7 +415,7 @@ def main(argv=None):
             check_video(timeline, video)
             status.set(state="scanned", aafs=count, kind=kind, **describe(timeline, aaf, video))
         else:
-            run(folder, status, a.aaf, a.video, a.no_video, a.allow_missing, a.fresh, a.no_clean)
+            run(folder, status, a.aaf, a.video, a.no_video, a.allow_missing, a.fresh, a.no_clean, a.where, a.style)
     except Cancelled:
         status.set(state="cancelled", message="Stopped. Finished stages are kept.")
         return 3
@@ -406,7 +424,7 @@ def main(argv=None):
                    names="|".join(e.names[:40]))
         print("Missing:", *e.names, sep="\n  ", file=sys.stderr)
         return 2
-    except (AafError, media.MediaError) as e:
+    except (AafError, media.MediaError, places.PlaceError) as e:
         status.set(state="error", message=e)
         print(e, file=sys.stderr)
         return 1
