@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(BGVocalLab VERSION 0.4.0 LANGUAGES C CXX)
+project(BGVocalLab VERSION 0.5.0 LANGUAGES C CXX)
 
 option(BGVL_BUILD_PLUGIN "Build the VST3 plugin and the standalone app (needs JUCE)" ON)
 option(BGVL_BUILD_TESTS  "Build the automated tests" ON)

@@ -44,7 +44,7 @@ set_tests_properties(master_tests.master-cpu PROPERTIES RUN_SERIAL TRUE)
 
 if(TARGET BGVocalLab)
     # Links the plugin's own compiled code, so JUCE is not built a second time.
-    add_executable(plugin_tests PluginTests.cpp ReaperTests.cpp LinkTests.cpp VocalSyncTests.cpp VoiceCheckTests.cpp)
+    add_executable(plugin_tests PluginTests.cpp ReaperTests.cpp LinkTests.cpp VocalSyncTests.cpp VoiceCheckTests.cpp StemExportTests.cpp)
     bgvl_configure_test(plugin_tests)
     target_link_libraries(plugin_tests PRIVATE BGVocalLab)
     target_include_directories(plugin_tests PRIVATE $<TARGET_PROPERTY:BGVocalLab,INCLUDE_DIRECTORIES>
@@ -54,7 +54,7 @@ if(TARGET BGVocalLab)
         BGVL_BUILT_VST3="$<GENEX_EVAL:$<TARGET_PROPERTY:BGVocalLab_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
         BGVL_BUILT_MASTER_VST3="$<GENEX_EVAL:$<TARGET_PROPERTY:BGMasterLab_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>")
     add_dependencies(plugin_tests BGVocalLab_VST3 BGMasterLab_VST3) # The hosting tests load it.
-    bgvl_add_test_groups(plugin_tests parameters session host tracks song-tracks reaper chains easymix presets hosting editor host-threads link master-link sync sync-tracks sync-project sync-threads sync-closing sync-window mix-all side-chain one-plugin beat undo two-sides voice-check comparing beat-key favourites old-version)
+    bgvl_add_test_groups(plugin_tests parameters session host tracks song-tracks reaper chains easymix presets hosting editor host-threads link master-link sync sync-tracks sync-project sync-threads sync-closing sync-window mix-all side-chain one-plugin beat undo two-sides voice-check comparing beat-key favourites old-version stems)
     set_tests_properties(plugin_tests.easymix PROPERTIES RUN_SERIAL TRUE) # Measures how long a click takes.
 endif()
 

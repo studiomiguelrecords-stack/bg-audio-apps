@@ -32,12 +32,14 @@ target_sources(BGVocalLab PRIVATE
     Source/Plugin/Presets.cpp
     Source/Plugin/Session.cpp
     Source/Plugin/SlotParameter.cpp
+    Source/Plugin/StemExport.cpp
     Source/Plugin/VocalSync.cpp
     Source/Plugin/VoiceCheck.cpp
     Source/UI/ChainStrip.cpp
     Source/UI/Controls.cpp
     Source/UI/Editor.cpp
     Source/UI/EqPanel.cpp
+    Source/UI/ExportView.cpp
     Source/UI/GraphPanels.cpp
     Source/UI/ModulePanel.cpp
     Source/UI/PluginPicker.cpp

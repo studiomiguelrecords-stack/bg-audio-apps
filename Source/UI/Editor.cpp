@@ -25,7 +25,7 @@ Editor::Editor (PluginProcessor& p)
       gainKnob (p.parameter (p.modules().outputIndex(), OutputStage::gain), "Gain", colour::text, "Level after the whole chain."),
       ceilingKnob (p.parameter (p.modules().outputIndex(), OutputStage::ceiling), "Ceiling", colour::text,
                    "Nothing leaves the plugin above this level. A safety net, not a loudness tool."),
-      strip (p), simple (p), tracks (p), syncPage (p), card (p)
+      strip (p), simple (p), tracks (p), syncPage (p), card (p), stems (p)
 {
     setLookAndFeel (&look);
     addAndMakeVisible (content);
@@ -88,6 +88,11 @@ Editor::Editor (PluginProcessor& p)
     card.onHeightChanged = [this] { placeCard(); };
     simple.onChooseBeat = [this] { chooseBeat(); };
 
+    exportButton.setColour (juce::TextButton::buttonOnColourId, colour::gold);
+    exportButton.setTooltip ("Runs your recordings through this sound and saves them in a folder, ready for any DAW.");
+    exportButton.onClick = [this] { showExport (! stems.isVisible()); };
+    stems.onClose = [this] { showExport (false); };
+
     undoButton.setTitle ("Undo last change");
     redoButton.setTitle ("Redo change");
     undoButton.onClick = [this] { processor.undo(); showHistory(); strip.syncWithEngine(); simple.refresh(); };
@@ -116,7 +121,9 @@ Editor::Editor (PluginProcessor& p)
                                                                         &undoButton, &redoButton, &sideA, &sideB, &copySide, &compareButton })
         content.addAndMakeVisible (c);
     content.addChildComponent (card);
+    content.addChildComponent (stems);
     content.addChildComponent (dropHint);
+    content.addChildComponent (exportButton);
 
     content.setSize (kBaseWidth, kBaseHeight);
     layOutContent();
@@ -221,8 +228,16 @@ void Editor::showSync()
     showView();
 }
 
+void Editor::showExport (bool visible)
+{
+    stems.setVisible (visible);
+    exportButton.setToggleState (visible, juce::dontSendNotification);
+    if (visible) { stems.refresh(); stems.toFront (false); }
+}
+
 void Editor::showView()
 {
+    showExport (false);
     const bool advanced = processor.advancedView, mixing = processor.tracksView && ! advanced, syncing = processor.syncView && ! advanced && ! mixing;
     simpleButton.setToggleState (! advanced && ! mixing && ! syncing, juce::dontSendNotification);
     advancedButton.setToggleState (advanced, juce::dontSendNotification);
@@ -232,8 +247,9 @@ void Editor::showView()
     syncPage.setVisible (syncing);
     if (syncing) syncPage.refresh();
     tracks.setVisible (mixing);
-    chooseButton.setVisible (mixing);
-    latencyLabel.setVisible (! mixing);
+    exportButton.setVisible (isStandalone()); // There are no tracks to choose there, and nobody to compensate latency.
+    chooseButton.setVisible (mixing && ! isStandalone());
+    latencyLabel.setVisible (! mixing && ! isStandalone());
     if (mixing) card.setVisible (false);
     for (juce::Component* c : std::initializer_list<juce::Component*> { &inputLevel, &trimKnob, &voiceButton }) c->setVisible (! mixing); // Every strip has its own.
     strip.setVisible (advanced);
@@ -355,12 +371,21 @@ namespace { const juce::String kSongFiles = "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.o
 
 bool Editor::isInterestedInFileDrag (const juce::StringArray& files)
 {
+    if (files.size() > 1 || stems.isVisible()) return isStandalone() || stems.isVisible();
     return files.size() == 1 && juce::WildcardFileFilter (kSongFiles, {}, {}).isFileSuitable (juce::File (files[0]));
+}
+
+void Editor::fileDragEnter (const juce::StringArray& files, int, int)
+{
+    dropHint.text = files.size() > 1 || stems.isVisible() ? "Drop the recordings to export them as stems" : "Drop the beat to find the key of the song";
+    dropHint.setVisible (true);
+    dropHint.toFront (false);
 }
 
 void Editor::filesDropped (const juce::StringArray& files, int, int)
 {
     dropHint.setVisible (false);
+    if (files.size() > 1 || stems.isVisible()) { if (! stems.isVisible()) showExport(); stems.addFiles (files); return; }
     if (files.size() == 1) processor.openBeat (juce::File (files[0]));
 }
 
@@ -380,7 +405,7 @@ void Editor::DropHint::paint (juce::Graphics& g)
     g.setColour (colour::gold);
     g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (18.0f), 16.0f, 3.0f);
     g.setFont (font (30.0f, true));
-    g.drawText ("Drop the beat to find the key of the song", getLocalBounds(), juce::Justification::centred);
+    g.drawText (text, getLocalBounds(), juce::Justification::centred);
 }
 
 void Editor::showMode()
@@ -432,6 +457,7 @@ void Editor::refresh (double frameSeconds)
         closeStaleWindows();
         showHistory();
         if (card.isVisible()) card.refresh();
+        if (stems.isVisible()) stems.refresh();
         const auto checking = processor.voiceCheck().now();
         voiceButton.setToggleState (checking == VoiceCheck::State::listening && card.isVisible(), juce::dontSendNotification);
         const auto key = processor.masterKey();
@@ -480,6 +506,7 @@ void Editor::layOutContent()
     top.removeFromLeft (12);
     for (auto* b : { &liveButton, &mixButton }) put (*b, 48);
     latencyLabel.setBounds (top.withTrimmedLeft (4).withTrimmedRight (4));
+    exportButton.setBounds (top.withSizeKeepingCentre (top.getWidth() - 10, 30));
     chooseButton.setBounds (top.withSizeKeepingCentre (top.getWidth() - 10, 30));
 
     auto body = juce::Rectangle<int> (kBaseWidth, kBaseHeight).withTrimmedTop (kTopBar).withTrimmedBottom (kMargin);
@@ -497,6 +524,7 @@ void Editor::layOutContent()
 
     simple.setBounds (body.withTrimmedTop (8));
     syncPage.setBounds (simple.getBounds());
+    stems.setBounds (simple.getBounds().expanded (2, 4)); // Nothing of the page behind it looks out.
     tracks.setBounds (juce::Rectangle<int>::leftTopRightBottom (10, kTopBar + 8, body.getRight(), body.getBottom()));
     placePanel();
     placeCard();

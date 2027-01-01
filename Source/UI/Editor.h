@@ -2,6 +2,7 @@
 
 #include "../Plugin/PluginProcessor.h"
 #include "ChainStrip.h"
+#include "ExportView.h"
 #include "ModulePanel.h"
 #include "PresetMenu.h"
 #include "SimpleView.h"
@@ -40,6 +41,10 @@ public:
     /// Doubles in time with the lead.
     void showSync();
 
+    /// Recordings in, finished stems out. The standalone app has a button for it.
+    void showExport (bool visible = true);
+    ExportView& exportView() noexcept { return stems; }
+
     /// Opens a VST3 file into the chain and shows its window. Returns the slot, or -1.
     int addPluginFile (const juce::String& path, std::optional<int> lane = {});
     void openHostedWindow (int slot);
@@ -50,7 +55,7 @@ public:
 
     // The beat of the song, dropped anywhere on the window: its key is found.
     bool isInterestedInFileDrag (const juce::StringArray&) override;
-    void fileDragEnter (const juce::StringArray&, int, int) override { dropHint.setVisible (true); dropHint.toFront (false); }
+    void fileDragEnter (const juce::StringArray&, int, int) override;
     void fileDragExit (const juce::StringArray&) override            { dropHint.setVisible (false); }
     void filesDropped (const juce::StringArray&, int, int) override;
 
@@ -74,6 +79,7 @@ private:
     void placeCard();
     void showHistory();
     void chooseBeat();
+    bool isStandalone() const { return processor.wrapperType == juce::AudioProcessor::wrapperType_Standalone; }
 
     struct Content final : juce::Component
     {
@@ -89,7 +95,7 @@ private:
 
     juce::TextButton simpleButton { "Simple" }, advancedButton { "Advanced" }, tracksButton { "Tracks" }, syncButton { "Sync" }, chooseButton { "Choose tracks" }, voiceButton { "Voice Check" };
     juce::TextButton undoButton { "undo" }, redoButton { "redo" }, sideA { "A" }, sideB { "B" }, copySide { "Copy" }, compareButton { "Compare" };
-    juce::TextButton liveButton { "Live" }, mixButton { "Mix" }, bypassButton { "Bypass" };
+    juce::TextButton liveButton { "Live" }, mixButton { "Mix" }, bypassButton { "Bypass" }, exportButton { "Export stems" };
     juce::ButtonParameterAttachment bypassAttachment;
     juce::Label latencyLabel;
 
@@ -100,7 +106,8 @@ private:
     TracksView tracks;
     SyncView syncPage;
     VoiceCard card;
-    struct DropHint final : juce::Component { void paint (juce::Graphics&) override; } dropHint;
+    ExportView stems;
+    struct DropHint final : juce::Component { void paint (juce::Graphics&) override; juce::String text; } dropHint;
     std::unique_ptr<ModulePanel> panel;
     std::unique_ptr<ModulePresetBar> presetBar;
     std::map<int, std::unique_ptr<HostedWindow>> hostedWindows;
